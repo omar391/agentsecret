@@ -144,12 +144,13 @@ async function rotate(
     if (at - lastRotation < rotationSeconds(env)) return null;
   }
   const value = reference("as2", principal.tenant);
-  await authority(env, principal.tenant, {
+  const rotated = await authority<boolean>(env, principal.tenant, {
     op: "rotate_session",
     principal,
     hash: await hash(value),
+    allowSuperseded: !force,
   });
-  return value;
+  return rotated ? value : null;
 }
 
 /**

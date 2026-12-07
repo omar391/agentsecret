@@ -1,4 +1,8 @@
 import type { RegistryDatabase } from "./registry/database";
+import type {
+  CimdFetch,
+  ExternalClientBinding,
+} from "./security/oauth-clients";
 
 /**
  * Platform-neutral environment bindings.
@@ -20,6 +24,11 @@ export interface Env {
   VAULT_KEYS?: string;
   VAULT_ACTIVE_KEY?: string;
   OAUTH_CLIENTS?: string;
+  CIMD_ALLOWED_HOSTS?: string;
+  CIMD_ALLOWED_ORIGINS?: string;
+  CIMD_ADVERTISED_ISSUER?: string;
+  NODE_TRUSTED_PROXY_IPS?: string;
+  CIMD_FETCH?: CimdFetch;
   WORKLOAD_TRUST?: string;
   PUBLIC_ORIGIN?: string;
   MONTHLY_ALLOWANCE?: string;
@@ -102,6 +111,8 @@ export interface Session {
   /** Stable trusted workload identity used to recover write receipts across DPoP key rotation. */
   agentId?: string;
   jkt?: string;
+  /** Present only on Bearer sessions issued for a hosted MCP connector. */
+  connectorGrantId?: string;
   exp: number;
   epoch: number;
   parent?: string;
@@ -140,6 +151,9 @@ export interface Grant {
   aliases?: string[];
   /** Captured atomically when the human approves the grant. */
   policyBindings?: Record<string, string>;
+  /** Marks connector-only redemption and binds the approved policy revisions. */
+  connectorPolicyRevisions?: Record<string, string>;
+  externalClient?: ExternalClientBinding;
   lastPoll?: number;
 }
 export interface ProxyRequestParams {

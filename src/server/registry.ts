@@ -166,10 +166,16 @@ export function applyRegistryMigrations(
   for (const file of files) {
     if (applied.has(file)) continue;
     const sql = readFileSync(migrationsDir + "/" + file, "utf8");
-    db.exec(sql);
-    db.prepare("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)").run(
-      file,
-      Date.now(),
-    );
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(sql);
+      db.prepare(
+        "INSERT INTO _migrations (name, applied_at) VALUES (?, ?)",
+      ).run(file, Date.now());
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 }

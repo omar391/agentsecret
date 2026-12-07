@@ -26,12 +26,19 @@ import {
 } from "./security/sanitizer";
 import { isSsrfTarget } from "./security/policy";
 import { pinnedFetch } from "./security/pinned-fetch";
+import { CONNECTOR_REVIEW_PATH } from "./security/connector";
 
 const UNSUPPORTED_TRANSPORT_HEADERS =
   /^(connection|keep-alive|proxy-connection|proxy-authenticate|te|trailer|upgrade|expect)$/i;
 const HTTP_FIELD_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/;
 const BROKER_CONTROLLED_ENCODING_HEADERS =
   /^(accept-encoding|content-encoding)$/i;
+export type AuthorizedProxy = {
+  policy: SecretPolicy;
+  vault: Envelope | null;
+  connection?: (VaultConnection & { envelope: Envelope }) | null;
+};
+
 function isSupportedHeaderValue(value: string): boolean {
   if (
     value !== value.trim() ||
@@ -301,11 +308,23 @@ export async function execute(
   ctx: BackgroundContext,
 ) {
   const params = normalize(input);
-  const authorized = await authority<{
-    policy: SecretPolicy;
-    vault: Envelope | null;
-    connection?: (VaultConnection & { envelope: Envelope }) | null;
-  }>(env, principal.tenant, {
+  if (principal.connectorGrantId) {
+    const authorized = await authority<
+      | { approvalId: string }
+      | { result: Awaited<ReturnType<typeof sendAuthorizedProxy>> }
+    >(env, principal.tenant, { op: "execute", principal, params });
+    if ("approvalId" in authorized)
+      return {
+        status: "approval_required",
+        approval_url: new URL(
+          CONNECTOR_REVIEW_PATH + "?id=" + authorized.approvalId,
+          principal.audience,
+        ).toString(),
+      };
+    if (!("result" in authorized)) throw new HttpError(503, "authority_error");
+    return authorized.result;
+  }
+  const authorized = await authority<AuthorizedProxy>(env, principal.tenant, {
     op: "execute",
     principal,
     proof,
@@ -328,12 +347,9 @@ export async function executeCapability(
     capability,
   );
   if (!match) throw new HttpError(401, "invalid_proxy_capability");
-  const authorized = await authority<{
-    policy: SecretPolicy;
-    vault: Envelope | null;
-    connection?: (VaultConnection & { envelope: Envelope }) | null;
-    principal: Principal;
-  }>(env, match[1], {
+  const authorized = await authority<
+    AuthorizedProxy & { principal: Principal }
+  >(env, match[1], {
     op: "execute_proxy_capability",
     capabilityHash: await hash(capability),
     requestDigest: await hash(JSON.stringify(params)),
@@ -341,16 +357,31 @@ export async function executeCapability(
   return executeAuthorized(params, authorized, authorized.principal, env, ctx);
 }
 
-async function executeAuthorized(
+function executeAuthorized(
   params: ProxyRequestParams,
-  authorized: {
-    policy: SecretPolicy;
-    vault: Envelope | null;
-    connection?: (VaultConnection & { envelope: Envelope }) | null;
-  },
+  authorized: AuthorizedProxy,
   principal: Principal,
   env: Env,
   ctx: BackgroundContext,
+) {
+  return sendAuthorizedProxy(params, authorized, principal, env, (event) =>
+    ctx.waitUntil(
+      authority(env, principal.tenant, {
+        op: "record_audit",
+        id: random(12),
+        event,
+      }).catch(() => undefined),
+    ),
+  );
+}
+
+export async function sendAuthorizedProxy(
+  params: ProxyRequestParams,
+  authorized: AuthorizedProxy,
+  principal: Principal,
+  env: Env,
+  audit: (event: unknown) => void,
+  beforeSend?: () => void,
 ) {
   if (
     authorized.policy.injectionType === "header" &&
@@ -443,30 +474,28 @@ async function executeAuthorized(
   }
   let response: Response;
   try {
-    response = await pinnedFetch(url.toString(), {
-      method: params.method,
-      headers,
-      body: outboundBody,
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch {
+    response = await pinnedFetch(
+      url.toString(),
+      {
+        method: params.method,
+        headers,
+        body: outboundBody,
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      },
+      { beforeSend },
+    );
+  } catch (error) {
+    if (beforeSend && error instanceof HttpError) throw error;
     throw new HttpError(502, "upstream_unavailable");
   }
-  const event = {
+  audit({
     at: new Date().toISOString(),
     alias: params.secret_alias,
     method: params.method,
     host: url.host,
     status: response.status,
-  };
-  ctx.waitUntil(
-    authority(env, principal.tenant, {
-      op: "record_audit",
-      id: random(12),
-      event,
-    }).catch(() => undefined),
-  );
+  });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
     return {

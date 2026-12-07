@@ -4,15 +4,37 @@ import type {
   Grant,
   Principal,
   Proof,
+  ProxyRequestParams,
   SecretPolicy,
   VaultConnection,
 } from "../types";
+import { sendAuthorizedProxy, type AuthorizedProxy } from "../broker";
 import {
+  equal,
   HttpError,
   isWellFormedUnicode,
   now,
+  random,
   reference,
 } from "../security/primitives";
+import {
+  CONNECTOR_ACCESS_TTL,
+  CONNECTOR_GRANT_TTL,
+  CONNECTOR_MAX_ROTATIONS,
+  CONNECTOR_MIN_REFRESH_INTERVAL,
+  CONNECTOR_SCOPES,
+  oauthClient,
+  type ConnectorApproval,
+  type ConnectorGrant,
+} from "../security/connector";
+import {
+  externalClientName,
+  externalRedirectMatches,
+  isAllowedCimdId,
+  isDynamicClientId,
+  resolveExternalClient,
+} from "../security/oauth-clients";
+import { renewRegistration } from "../registry/oauth-clients";
 import {
   browserGrantOrigin,
   browserGrantOriginAllowed,
@@ -245,6 +267,11 @@ const AUTHORITY_OPERATIONS = [
   "peek_grant",
   "approve_device",
   "redeem",
+  "rotate_connector_refresh",
+  "revoke_connector_refresh",
+  "list_connector_grants",
+  "review_connector_approval",
+  "decide_connector_approval",
   "poll",
   "federate",
   "policies",
@@ -553,7 +580,13 @@ export class AuthorityKernel {
   private session(p: Principal): Session {
     if (p.bootstrap) return p;
     const session = this.get<Session>("session:" + p.hash);
-    if (!session || !this.validSessionChain(p.hash, session))
+    if (
+      !session ||
+      p.connectorGrantId !== session.connectorGrantId ||
+      !this.validSessionChain(p.hash, session) ||
+      (session.connectorGrantId &&
+        !this.connectorGrant(session.connectorGrantId))
+    )
       throw new HttpError(401, "invalid_token");
     return session;
   }
@@ -701,6 +734,11 @@ export class AuthorityKernel {
         // if alarm scheduling fails, fail before state mutation.
         await this.storage.setAlarm(Date.now() + 10_000);
       }
+      const externalExchange =
+        command.op === "redeem" || command.op === "rotate_connector_refresh"
+          ? this.validateExternalExchange(command)
+          : undefined;
+      const validatedClient = externalExchange && (await externalExchange);
       const result =
         command.op === "confirm_deleted"
           ? await this.confirmDeletion(
@@ -708,7 +746,31 @@ export class AuthorityKernel {
                 command.tenant || command.accountId || this.instanceName || "",
               ),
             )
-          : this.storage.transactionSync(() => this.handle(command));
+          : command.op === "execute" &&
+              (command.principal as Principal)?.connectorGrantId
+            ? await this.executeConnector(command)
+            : this.storage.transactionSync(() =>
+                this.handle(command, false, validatedClient?.key),
+              );
+      if (validatedClient?.renewAfterIssue) {
+        // Keep the newly issued credentials private until the registry renews the live client.
+        let renewed = false;
+        try {
+          const { db, clientId } = validatedClient.renewAfterIssue;
+          renewed = await renewRegistration(db, clientId);
+        } finally {
+          if (!renewed) {
+            this.storage.transactionSync(() => {
+              this.remove("connector-grant:" + String(command.grantId));
+              this.remove("session:" + String(command.tokenHash));
+              this.remove(
+                "connector-refresh:" + String(command.nextRefreshHash),
+              );
+            });
+          }
+        }
+        if (!renewed) throw new HttpError(400, "invalid_grant");
+      }
       this.background(this.scheduleCleanup());
       return { ok: true, value: result };
     } catch (error) {
@@ -717,7 +779,43 @@ export class AuthorityKernel {
       throw error;
     }
   }
-  private handle(c: Command): unknown {
+  private async executeConnector(command: Command) {
+    const params = command.params as ProxyRequestParams;
+    const principal = command.principal as Principal;
+    const c = {
+      ...command,
+      alias: params.secret_alias,
+      url: params.url,
+      method: params.method,
+    };
+    const authorized = this.storage.transactionSync(
+      () => this.handle(c) as AuthorizedProxy | { approvalId: string },
+    );
+    if ("approvalId" in authorized) return authorized;
+    const result = await sendAuthorizedProxy(
+      params,
+      authorized,
+      principal,
+      this.env,
+      (event) =>
+        this.background(
+          this.dispatch({
+            op: "record_audit",
+            id: random(12),
+            event,
+          }).catch(() => undefined),
+        ),
+      // The transport calls this immediately before sending, in the same turn
+      // as the transaction. Policy and revocation commands use this authority.
+      () => this.storage.transactionSync(() => this.handle(c, true)),
+    );
+    return { result };
+  }
+  private handle(
+    c: Command,
+    dispatchingConnector = false,
+    validatedClientKey?: string,
+  ): unknown {
     // Second closed-set gate, first statement of the handler body. `dispatch` has already refused
     // anything outside the set plus `confirm_deleted`, so this is defence in depth and, more
     // importantly, the narrowing that binds the `switch` below to `AuthorityOperation`: a `case`
@@ -752,6 +850,13 @@ export class AuthorityKernel {
       }
     }
     const p = c.principal as Principal;
+    if (
+      p?.connectorGrantId &&
+      !["authenticate", "policies", "agent_connections", "execute"].includes(
+        c.op,
+      )
+    )
+      throw new HttpError(403, "connector_operation_forbidden");
     switch (c.op) {
       case "activate_account": {
         if (
@@ -962,8 +1067,15 @@ export class AuthorityKernel {
         // derived from the stored one rather than from the command, so a caller cannot change the
         // tenant, scopes, audience or expiry it rotates into. The two writes run inside the
         // transaction `handle` opens, and every edge reads the session through this same object.
-        if (!this.get<Session>("session:" + p.hash))
-          throw new HttpError(401, "invalid_token");
+        const stored = this.get<Session>("session:" + p.hash);
+        if (!stored) throw new HttpError(401, "invalid_token");
+        if (
+          c.allowSuperseded === true &&
+          stored.purpose === "control" &&
+          stored.superseded &&
+          this.validSessionChain(p.hash, stored, true)
+        )
+          return false;
         const current = this.control(p);
         // Keep the old record as a rotation ancestor: approved grants and agent sessions bind to
         // this digest. Descendants remain valid only while each ancestor remains live.
@@ -986,7 +1098,7 @@ export class AuthorityKernel {
       }
       case "authenticate": {
         const session = this.session(p);
-        if (session.purpose === "agent") {
+        if (session.purpose === "agent" && !session.connectorGrantId) {
           const proof = c.proof as Proof | undefined;
           if (!proof || proof.jkt !== session.jkt)
             throw new HttpError(401, "invalid_dpop_proof");
@@ -1009,12 +1121,19 @@ export class AuthorityKernel {
         return true;
       case "revoke": {
         this.control(p);
-        if (c.hash) this.remove("session:" + String(c.hash));
-        else this.put("epoch", this.epoch() + 1);
+        if (c.hash) {
+          this.remove("session:" + String(c.hash));
+          if (!p.bootstrap) this.remove("connector-grant:" + String(c.hash));
+        } else this.put("epoch", this.epoch() + 1);
         return true;
       }
       case "put_grant": {
         const grant = c.grant as Grant;
+        if (
+          grant.externalClient &&
+          (grant.kind !== "code" || c.connector !== true)
+        )
+          throw new HttpError(400, "invalid_grant");
         if (grant.kind === "code") this.control(p);
         else this.replay(c.proof as Proof);
         if (grant.status === "approved" && grant.kind === "code") {
@@ -1038,14 +1157,27 @@ export class AuthorityKernel {
             !this.sameBindings(bindings, this.bindPolicies(aliases)) ||
             !this.sameBindings(reviewedConnections, connectionBindings) ||
             reviewed.clientId !== grant.clientId ||
+            JSON.stringify(reviewed.externalClient) !==
+              JSON.stringify(grant.externalClient) ||
             (reviewed.parent !== (grant.parent || "") &&
               (!grant.parent ||
                 !this.descendsFrom(grant.parent, reviewed.parent))) ||
             JSON.stringify(reviewed.scopes) !== JSON.stringify(grant.scopes) ||
+            (reviewed.connectorPolicyRevisions !== undefined) !==
+              (c.connector === true) ||
             reviewed.requestDigest !== c.requestDigest
           )
             throw new HttpError(409, "consent_stale");
           grant.policyBindings = bindings;
+          if (reviewed.connectorPolicyRevisions !== undefined) {
+            const revisions = this.selectBindings<string>(
+              reviewed.connectorPolicyRevisions,
+              aliases,
+            );
+            if (!this.sameBindings(revisions, this.policyRevisions(aliases)))
+              throw new HttpError(409, "consent_stale");
+            grant.connectorPolicyRevisions = revisions;
+          }
           grant.exp = Math.min(grant.exp, reviewed.grantExp);
           grant.sessionExp = Math.min(
             grant.sessionExp || reviewed.sessionExp,
@@ -1113,9 +1245,15 @@ export class AuthorityKernel {
           connectionBindings,
           aliases,
           clientId: String(c.clientId),
+          ...(c.externalClient !== undefined && {
+            externalClient: c.externalClient,
+          }),
           parent: p.bootstrap ? "" : p.hash,
           scopes: c.scopes,
           requestDigest: String(c.requestDigest),
+          ...(c.connector === true && {
+            connectorPolicyRevisions: this.policyRevisions(aliases),
+          }),
         };
         this.put("consent:" + key, reviewed, reviewed.exp);
         return {
@@ -1315,6 +1453,66 @@ export class AuthorityKernel {
           throw new HttpError(400, "invalid_grant");
         if (JSON.stringify(grant) !== c.expected)
           throw new HttpError(400, "invalid_grant");
+        const connector = grant.connectorPolicyRevisions !== undefined;
+        if (
+          connector !== (c.connector === true) ||
+          (!connector && grant.externalClient)
+        )
+          throw new HttpError(400, "invalid_grant");
+        if (connector) {
+          const parent =
+            grant.parent && this.get<Session>("session:" + grant.parent);
+          const aliases = grant.aliases || [];
+          const scopes = grant.scopes;
+          if (
+            grant.kind !== "code" ||
+            grant.jkt ||
+            grant.clientId === "agentsecret-cli" ||
+            grant.audience !== c.audience ||
+            !grant.redirectUri ||
+            (grant.externalClient
+              ? validatedClientKey !== key ||
+                !this.externalClientAvailable(grant)
+              : !this.configuredConnector(grant.clientId, grant.redirectUri)) ||
+            !parent ||
+            parent.purpose !== "control" ||
+            !grant.connectorPolicyRevisions ||
+            !this.sameBindings(
+              grant.connectorPolicyRevisions,
+              this.policyRevisions(aliases),
+            ) ||
+            !this.sameBindings(grant.policyBindings, this.bindPolicies(aliases))
+          )
+            throw new HttpError(400, "invalid_grant");
+          if (
+            !scopes.length ||
+            new Set(scopes).size !== scopes.length ||
+            scopes.some((scope) => !CONNECTOR_SCOPES.includes(scope))
+          )
+            throw new HttpError(400, "invalid_scope");
+          const grantId = String(c.grantId);
+          const at = now();
+          const family: ConnectorGrant = {
+            clientId: grant.clientId,
+            ...(grant.externalClient && {
+              externalClient: grant.externalClient,
+            }),
+            redirectUri: grant.redirectUri,
+            tenant: parent.tenant,
+            audience: grant.audience,
+            epoch: grant.epoch,
+            exp: at + CONNECTOR_GRANT_TTL,
+            lastIssuedAt: at,
+            rotationCount: 0,
+            aliases,
+            scopes,
+            policyBindings: grant.policyBindings,
+            policyRevisions: grant.connectorPolicyRevisions,
+          };
+          this.put("connector-grant:" + grantId, family, family.exp);
+          this.remove(key);
+          return this.issueConnectorSession(grantId, family, scopes, c);
+        }
         const proof = c.proof as Proof;
         if (!proof || (grant.jkt && grant.jkt !== proof.jkt))
           throw new HttpError(400, "invalid_dpop_proof");
@@ -1339,6 +1537,169 @@ export class AuthorityKernel {
         this.remove(key);
         if (grant.userCode) this.remove("device-code:" + grant.userCode);
         return session;
+      }
+      case "rotate_connector_refresh": {
+        const key = "connector-refresh:" + String(c.refreshHash);
+        const token = this.get<{ grantId: string; rotated: boolean }>(key);
+        const grant = token && this.connectorGrant(token.grantId);
+        if (
+          !token ||
+          !grant ||
+          grant.clientId !== c.clientId ||
+          grant.audience !== c.audience
+        )
+          throw new HttpError(400, "invalid_grant");
+        if (grant.externalClient && c.usesClientAuthentication)
+          throw new HttpError(400, "invalid_client");
+        if (token.rotated) {
+          this.remove("connector-grant:" + token.grantId);
+          // A thrown error would roll back revocation along with the failed exchange.
+          return null;
+        }
+        const { at, rotations, scopes } = this.connectorRefreshTerms(
+          grant,
+          token.grantId,
+          c.scope,
+        );
+        if (
+          grant.externalClient &&
+          validatedClientKey !== "connector-grant:" + token.grantId
+        )
+          throw new HttpError(400, "invalid_grant");
+        this.put(key, { ...token, rotated: true }, grant.exp);
+        this.put(
+          "connector-grant:" + token.grantId,
+          { ...grant, rotationCount: rotations + 1, lastIssuedAt: at },
+          grant.exp,
+        );
+        return this.issueConnectorSession(token.grantId, grant, scopes, c);
+      }
+      case "revoke_connector_refresh": {
+        const token = this.get<{ grantId: string }>(
+          "connector-refresh:" + String(c.refreshHash),
+        );
+        const key = token && "connector-grant:" + token.grantId;
+        const grant = key && this.get<ConnectorGrant>(key);
+        if (
+          key &&
+          grant &&
+          grant.clientId === c.clientId &&
+          grant.audience === c.audience &&
+          grant.tenant === c.tenant
+        )
+          this.remove(key);
+        return true;
+      }
+      case "list_connector_grants": {
+        const owner = this.control(p);
+        if (p.bootstrap) throw new HttpError(401, "customer_session_required");
+        return this.storage
+          .exec<{ key: string; value: string }>(
+            "SELECT key, value FROM records WHERE key LIKE 'connector-grant:%' AND expires > ?",
+            now(),
+          )
+          .toArray()
+          .flatMap(({ key, value }) => {
+            const grant = JSON.parse(value) as ConnectorGrant;
+            return grant.tenant === owner.tenant && grant.epoch === owner.epoch
+              ? [
+                  {
+                    grantId: key.slice("connector-grant:".length),
+                    clientId: grant.clientId,
+                    clientName:
+                      grant.externalClient?.name ||
+                      oauthClient(this.env, grant.clientId)?.name ||
+                      grant.clientId,
+                    aliases: grant.aliases,
+                    expiresAt: grant.exp,
+                  },
+                ]
+              : [];
+          });
+      }
+      case "review_connector_approval":
+      case "decide_connector_approval": {
+        const owner = this.control(p);
+        if (p.bootstrap) throw new HttpError(401, "customer_session_required");
+        const reviewKey = "connector-review:" + String(c.id);
+        const approval = this.get<ConnectorApproval>(reviewKey);
+        const grant = approval && this.connectorGrant(approval.grantId);
+        const policy =
+          approval &&
+          (this.get<SecretPolicy[]>("policies") || []).find(
+            (item) => item.alias === approval.alias,
+          );
+        if (
+          !approval ||
+          !grant ||
+          grant.tenant !== owner.tenant ||
+          !policy ||
+          !this.connectorPolicyMatches(grant, policy) ||
+          approval.revision !== this.policyRevision(approval.alias)
+        )
+          throw new HttpError(404, "approval_not_found");
+        // Session rotation keeps the same consent bound to the sign-in that opened it.
+        let ownerRoot = p.hash;
+        let ancestor = owner;
+        while (ancestor.parent) {
+          ownerRoot = ancestor.parent;
+          const parent = this.get<Session>("session:" + ownerRoot);
+          if (!parent) throw new HttpError(401, "invalid_token");
+          ancestor = parent;
+        }
+        const consentKey = "connector-consent:" + approval.id + ":" + ownerRoot;
+        let consentId = this.get<string>(consentKey);
+        if (c.op === "review_connector_approval") {
+          if (approval.status === "pending" && !consentId) {
+            consentId = random(24);
+            this.put(
+              consentKey,
+              consentId,
+              Math.min(now() + 600, grant.exp, owner.exp),
+            );
+          }
+          return {
+            approval,
+            consentId: approval.status === "pending" ? consentId : null,
+            clientName:
+              grant.externalClient?.name ||
+              oauthClient(this.env, grant.clientId)?.name ||
+              grant.clientId,
+            ...(grant.externalClient && {
+              unverifiedClient: {
+                id: grant.clientId,
+                callbackOrigin: new URL(grant.redirectUri).origin,
+              },
+            }),
+            policy,
+          };
+        }
+        if (approval.status !== "pending")
+          throw new HttpError(409, "approval_already_decided");
+        if (
+          !consentId ||
+          typeof c.consentKey !== "string" ||
+          !equal(consentId, c.consentKey)
+        )
+          throw new HttpError(403, "approval_consent_required");
+        const decision = c.decision;
+        if (decision !== "approved" && decision !== "denied")
+          throw new HttpError(400, "invalid_approval_decision");
+        this.put(reviewKey, { ...approval, status: decision }, grant.exp);
+        this.remove(consentKey);
+        this.recordAudit(random(12), {
+          at: new Date().toISOString(),
+          event: "connector_approval",
+          decision,
+          grantId: approval.grantId,
+          clientId: grant.clientId,
+          alias: approval.alias,
+          origin: approval.origin,
+          host: new URL(approval.origin).host,
+          method: approval.method,
+          status: 200,
+        });
+        return true;
       }
       case "poll": {
         const key = "grant:" + String(c.hash);
@@ -1380,6 +1741,15 @@ export class AuthorityKernel {
           !session.scopes.includes("admin")
         )
           throw new HttpError(403, "insufficient_scope");
+        if (session.connectorGrantId) {
+          const grant = this.connectorGrant(session.connectorGrantId);
+          if (!grant) throw new HttpError(401, "invalid_token");
+          return policies.filter(
+            (policy) =>
+              session.aliases?.includes(policy.alias) &&
+              this.connectorPolicyMatches(grant, policy),
+          );
+        }
         return session.aliases === undefined
           ? policies
           : policies.filter((policy) =>
@@ -1941,7 +2311,7 @@ export class AuthorityKernel {
             throw new HttpError(409, "provider_write_unsupported");
           saved = { ...policy, connectionRevision: connection.revision };
         }
-        this.put("policies", [
+        this.savePolicies([
           ...(this.get<SecretPolicy[]>("policies") || []).filter(
             (item) => item.alias !== policy.alias,
           ),
@@ -1995,13 +2365,12 @@ export class AuthorityKernel {
         if (findSelector) next.findSelector = findSelector;
         else delete next.findSelector;
         policies[index] = next;
-        this.put("policies", policies);
+        this.savePolicies(policies);
         return true;
       }
       case "delete_policy":
         this.control(p);
-        this.put(
-          "policies",
+        this.savePolicies(
           (this.get<SecretPolicy[]>("policies") || []).filter(
             (item) => item.alias !== c.alias,
           ),
@@ -2254,8 +2623,7 @@ export class AuthorityKernel {
       case "save_vault":
         this.control(p);
         this.put("vault", c.envelope);
-        this.put(
-          "policies",
+        this.savePolicies(
           (this.get<SecretPolicy[]>("policies") || []).map((item) =>
             item.connectionId
               ? item
@@ -2311,8 +2679,7 @@ export class AuthorityKernel {
           "vault:connections",
           connections.filter((item) => item.id !== c.id),
         );
-        this.put(
-          "policies",
+        this.savePolicies(
           (this.get<SecretPolicy[]>("policies") || []).map((item) =>
             item.connectionId === c.id
               ? { ...item, connectionId: "disconnected" }
@@ -2355,8 +2722,7 @@ export class AuthorityKernel {
         const previousRevisions = new Map(
           connections.map((item) => [item.id, item.revision]),
         );
-        this.put(
-          "policies",
+        this.savePolicies(
           (this.get<SecretPolicy[]>("policies") || []).map((item) => {
             const revision = item.connectionId
               ? revisions.get(item.connectionId)
@@ -2796,13 +3162,11 @@ export class AuthorityKernel {
           .toArray()
           .map((row) => JSON.parse(row.value));
       case "record_audit":
-        this.put(
-          "audit:" + Date.now() + ":" + String(c.id),
-          c.event,
-          now() + 604800,
-        );
+        this.recordAudit(String(c.id), c.event);
         return true;
       case "execute": {
+        if (p.connectorGrantId && this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const session = this.session(p);
         if (
           !session.scopes.includes("secrets:proxy") &&
@@ -2845,7 +3209,7 @@ export class AuthorityKernel {
           throw new HttpError(503, "vault_connection_unavailable");
         if (connection && policy.connectionRevision !== connection.revision)
           throw new HttpError(503, "vault_connection_changed");
-        if (session.purpose === "agent") {
+        if (session.purpose === "agent" && !session.connectorGrantId) {
           if (
             !session.policyBindings ||
             (session.aliases || []).some(
@@ -2864,7 +3228,30 @@ export class AuthorityKernel {
         }
         const key = "usage:" + new Date().toISOString().slice(0, 7);
         const used = this.get<number>(key) || 0;
-        if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
+        if (!dispatchingConnector && used >= this.limit())
+          throw new HttpError(429, "quota_exceeded");
+        if (session.connectorGrantId) {
+          const grant = this.connectorGrant(session.connectorGrantId);
+          if (!grant) throw new HttpError(401, "invalid_token");
+          if (!this.connectorPolicyMatches(grant, policy))
+            throw new HttpError(403, "grant_policy_changed");
+          const approval = this.getOrCreateConnectorApproval(
+            session.connectorGrantId,
+            grant,
+            policy.alias,
+            new URL(String(c.url)).origin,
+            String(c.method),
+            !dispatchingConnector,
+          );
+          if (approval.status === "denied")
+            throw new HttpError(403, "approval_denied");
+          if (approval.status !== "approved") {
+            if (dispatchingConnector)
+              throw new HttpError(403, "approval_required");
+            return { approvalId: approval.id };
+          }
+          if (dispatchingConnector) return true;
+        }
         this.put(key, used + 1, now() + 70 * 86400);
         return {
           policy,
@@ -3040,6 +3427,261 @@ export class AuthorityKernel {
     // Deployment configuration is server-owned; request/client fields never reach this limit.
     const value = Number(this.env.MONTHLY_ALLOWANCE || 10000);
     return Number.isSafeInteger(value) && value > 0 ? value : 10000;
+  }
+  private configuredConnector(id: string, redirect: string) {
+    const client = oauthClient(this.env, id);
+    return client?.connector && client.redirectUris.includes(redirect);
+  }
+  private externalClientAvailable(grant: Grant | ConnectorGrant) {
+    return grant.externalClient?.kind === "dynamic"
+      ? isDynamicClientId(grant.clientId)
+      : grant.externalClient?.kind === "cimd" &&
+          isAllowedCimdId(this.env, grant.clientId);
+  }
+  // Global registry and egress work happen outside the tenant transaction.
+  // The transaction rechecks the one-use credential and the validated record key.
+  private validateExternalExchange(command: Command) {
+    if (command.op === "redeem") {
+      const key = "grant:" + String(command.hash);
+      const grant = this.get<Grant>(key);
+      if (
+        grant?.externalClient &&
+        command.connector === true &&
+        JSON.stringify(grant) === command.expected
+      )
+        return this.validateExternalConnector(
+          grant,
+          grant.scopes,
+          key,
+          String(command.tenant || this.instanceName || ""),
+          true,
+        );
+      return;
+    }
+    const token = this.get<{ grantId: string; rotated: boolean }>(
+      "connector-refresh:" + String(command.refreshHash),
+    );
+    // Spent tokens must still reach the transaction to revoke their family.
+    if (!token || token.rotated || command.usesClientAuthentication) return;
+    const grant = this.get<ConnectorGrant>("connector-grant:" + token.grantId);
+    if (
+      !grant?.externalClient ||
+      grant.clientId !== command.clientId ||
+      grant.audience !== command.audience ||
+      !this.connectorGrant(token.grantId)
+    )
+      return;
+    const { scopes } = this.connectorRefreshTerms(
+      grant,
+      token.grantId,
+      command.scope,
+    );
+    return this.validateExternalConnector(
+      grant,
+      scopes,
+      "connector-grant:" + token.grantId,
+      grant.tenant,
+    );
+  }
+  private async validateExternalConnector(
+    grant: Grant | ConnectorGrant,
+    scopes: string[],
+    key: string,
+    tenant: string,
+    codeExchange = false,
+  ) {
+    const binding = grant.externalClient;
+    if (!binding || !grant.redirectUri || !this.externalClientAvailable(grant))
+      throw new HttpError(400, "invalid_grant");
+    const env =
+      binding.kind === "dynamic" ? withRegistryDatabase(this.env) : this.env;
+    const client = await resolveExternalClient(
+      env,
+      grant.clientId,
+      binding.kind,
+      tenant,
+    ).catch((error) => {
+      if (error instanceof HttpError && error.status === 400)
+        throw new HttpError(400, "invalid_grant");
+      throw error;
+    });
+    if (
+      !client ||
+      !externalRedirectMatches(client, grant.redirectUri) ||
+      scopes.some((scope) => !client.scopes.includes(scope)) ||
+      (codeExchange &&
+        externalClientName(client, grant.clientId) !== binding.name)
+    )
+      throw new HttpError(400, "invalid_grant");
+    if (binding.kind === "dynamic") {
+      if (!env.DB) throw new HttpError(400, "invalid_grant");
+      if (codeExchange)
+        return {
+          key,
+          renewAfterIssue: { db: env.DB, clientId: grant.clientId },
+        };
+      if (!(await renewRegistration(env.DB, grant.clientId)))
+        throw new HttpError(400, "invalid_grant");
+    }
+    return { key };
+  }
+  private connectorRefreshTerms(
+    grant: ConnectorGrant,
+    grantId: string,
+    requested: unknown,
+  ) {
+    const rotations =
+      grant.rotationCount ??
+      this.storage
+        .exec<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM records
+             WHERE key LIKE 'connector-refresh:%'
+               AND json_extract(value, '$.grantId') = ?
+               AND json_extract(value, '$.rotated') = 1`,
+          grantId,
+        )
+        .toArray()[0].count;
+    if (rotations >= CONNECTOR_MAX_ROTATIONS)
+      throw new HttpError(400, "invalid_grant");
+    const at = now();
+    if (
+      at <
+      (grant.lastIssuedAt ?? grant.exp - CONNECTOR_GRANT_TTL) +
+        CONNECTOR_MIN_REFRESH_INTERVAL
+    )
+      throw new HttpError(429, "slow_down");
+    let scopes = grant.scopes;
+    if (requested !== undefined) {
+      if (typeof requested !== "string")
+        throw new HttpError(400, "invalid_scope");
+      scopes = [...new Set(requested.trim().split(/ +/))];
+      if (scopes.some((scope) => !grant.scopes.includes(scope)))
+        throw new HttpError(400, "invalid_scope");
+    }
+    return { at, rotations, scopes };
+  }
+  private connectorGrant(id: string): ConnectorGrant | null {
+    const grant = this.get<ConnectorGrant>("connector-grant:" + id);
+    return grant &&
+      grant.epoch === this.epoch() &&
+      (!this.instanceName || grant.tenant === this.instanceName) &&
+      (grant.externalClient
+        ? this.externalClientAvailable(grant)
+        : this.configuredConnector(grant.clientId, grant.redirectUri))
+      ? grant
+      : null;
+  }
+  private issueConnectorSession(
+    grantId: string,
+    grant: ConnectorGrant,
+    scopes: string[],
+    command: Command,
+  ): Session {
+    const at = now();
+    const session: Session = {
+      tenant: grant.tenant,
+      purpose: "agent",
+      audience: grant.audience,
+      connectorGrantId: grantId,
+      scopes,
+      aliases: (this.get<SecretPolicy[]>("policies") || [])
+        .filter((policy) => this.connectorPolicyMatches(grant, policy))
+        .map((policy) => policy.alias),
+      policyBindings: grant.policyBindings,
+      epoch: grant.epoch,
+      exp: Math.min(at + CONNECTOR_ACCESS_TTL, grant.exp),
+    };
+    if (session.exp <= at) throw new HttpError(400, "invalid_grant");
+    this.put("session:" + String(command.tokenHash), session, session.exp);
+    this.put(
+      "connector-refresh:" + String(command.nextRefreshHash),
+      { grantId, rotated: false },
+      grant.exp,
+    );
+    return session;
+  }
+  private getOrCreateConnectorApproval(
+    grantId: string,
+    grant: ConnectorGrant,
+    alias: string,
+    origin: string,
+    method: string,
+    create: boolean,
+  ): ConnectorApproval {
+    const revision = grant.policyRevisions[alias];
+    const key = "connector-approval:" + grantId + ":" + alias + ":" + revision;
+    const existing = this.get<string>(key);
+    if (existing) {
+      const approval = this.get<ConnectorApproval>(
+        "connector-review:" + existing,
+      );
+      if (
+        !approval ||
+        approval.grantId !== grantId ||
+        approval.alias !== alias ||
+        approval.revision !== revision
+      )
+        throw new HttpError(403, "approval_not_found");
+      return approval;
+    }
+    if (!create) throw new HttpError(403, "approval_not_found");
+    const approval: ConnectorApproval = {
+      id: random(32),
+      grantId,
+      alias,
+      revision,
+      origin,
+      method,
+      status: "pending",
+    };
+    this.put("connector-review:" + approval.id, approval, grant.exp);
+    this.put(key, approval.id, grant.exp);
+    return approval;
+  }
+  private connectorPolicyMatches(
+    grant: ConnectorGrant,
+    policy: SecretPolicy,
+  ): boolean {
+    return (
+      grant.aliases.includes(policy.alias) &&
+      grant.policyBindings[policy.alias] === JSON.stringify(policy) &&
+      grant.policyRevisions[policy.alias] ===
+        this.policyRevision(policy.alias) &&
+      (!policy.connectionId ||
+        (this.get<VaultConnection[]>("vault:connections") || []).some(
+          (connection) =>
+            connection.id === policy.connectionId &&
+            connection.revision === policy.connectionRevision,
+        ))
+    );
+  }
+  private recordAudit(id: string, event: unknown) {
+    this.put("audit:" + Date.now() + ":" + id, event, now() + 604800);
+  }
+  private savePolicies(policies: SecretPolicy[]) {
+    // Connector generations are separate so preexisting DPoP policy bindings stay valid.
+    const previous = new Map(
+      (this.get<SecretPolicy[]>("policies") || []).map((policy) => [
+        policy.alias,
+        JSON.stringify(policy),
+      ]),
+    );
+    for (const policy of policies) {
+      if (previous.get(policy.alias) !== JSON.stringify(policy))
+        this.put("policy-revision:" + policy.alias, random(16));
+      previous.delete(policy.alias);
+    }
+    for (const alias of previous.keys())
+      this.remove("policy-revision:" + alias);
+    this.put("policies", policies);
+  }
+  private policyRevision(alias: string): string {
+    return this.get<string>("policy-revision:" + alias) || "legacy";
+  }
+  private policyRevisions(aliases: string[]): Record<string, string> {
+    return Object.fromEntries(
+      aliases.map((alias) => [alias, this.policyRevision(alias)]),
+    );
   }
   private bindPolicies(aliases: string[]): Record<string, string> {
     const policies = this.get<SecretPolicy[]>("policies") || [];

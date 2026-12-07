@@ -57,6 +57,62 @@ process sharing the same data directory, registry migrations are applied once
 on start, and durable scheduled recovery resumes after restart. See
 `src/server/index.ts` for the full set of forwarded environment variables.
 
+`OAUTH_CLIENTS` maps OAuth client IDs to their registered HTTPS `redirectUris`.
+Set the JSON field `"connector": true` on a client to enable hosted MCP Bearer
+access when it requests `resource=<PUBLIC_ORIGIN>/mcp`. Clients without this
+setting continue to use DPoP.
+
+```sh
+export OAUTH_CLIENTS='{"example-connector":{"redirectUris":["https://client.example/callback"],"connector":true}}'
+```
+
+Public MCP clients can register at `POST /oauth/register` with a JSON body.
+Supply `redirect_uris` and set `token_endpoint_auth_method` to `none`.
+The endpoint issues a public client ID for authorization-code and refresh-token
+grants. Authorization requires S256 PKCE and `resource=<PUBLIC_ORIGIN>/mcp`.
+Request `secrets:read`, `secrets:proxy`, or both. HTTPS callbacks match exactly.
+HTTP callbacks may use `127.0.0.1`, `[::1]` or `localhost`. Only the port may
+vary at authorization, and the token exchange uses the exact callback from
+authorization. Consent shows the client name and callback host and marks
+public clients as unverified.
+
+Registration accepts at most 8 KiB, eight callback URLs of up to 2,048
+characters each, and a client name of up to 120 characters. The registry
+admits up to 10 requests per trusted peer per minute and holds up to 50
+live registrations per peer and 1,000 globally. Registrations expire after seven days of
+inactivity. Code and refresh exchanges recheck the registration before
+issuing tokens. The Node server uses the socket peer for registration
+limits by default. Set `NODE_TRUSTED_PROXY_IPS` to a comma-separated list of
+immediate proxy IPs to use the last address in `X-Forwarded-For`. Each
+trusted proxy must overwrite that header with its client address or append
+the address it observed.
+
+`CIMD_ALLOWED_HOSTS` enables HTTPS Client ID Metadata Documents on a
+comma-separated list of exact hostnames on port 443. Use
+`CIMD_ALLOWED_ORIGINS` for exact HTTPS origins on other ports. General
+discovery advertises dynamic registration. Set `CIMD_ADVERTISED_ISSUER` to the
+exact issuer URL to advertise CIMD for that issuer.
+The client ID URL must have a non-root path and the JSON document must
+repeat the exact URL as `client_id`. Supply the same public client metadata
+as for registration. The Node server uses address-pinned public HTTPS with
+a five-second deadline, an 8 KiB response limit, and a 60-second cache.
+Up to four distinct lookups per tenant and 16 globally may be in flight.
+Redirects from the document server are refused.
+
+Other hosts must apply registry migration `0007_oauth_client_registrations`
+and supply the trusted client IP to `handleApplicationRequest`. The shared
+registry adapter handles atomic rate admission, expired-row cleanup and
+capacity-checked insertion, live lookup, and expiry renewal. The optional
+`CIMD_FETCH` adapter must be available to both the application and the
+account authority. It must pin public addresses through TLS, reject
+redirects, enforce the response cap, and cancel when the supplied signal
+aborts.
+
+Turso registry migrations are forward-only. During an application rollback,
+retain the forward migration bundle and use its migration runner for the
+upgraded database. The runner rejects applied migration IDs that are missing
+from its bundle.
+
 ## Providers
 
 AgentSecret integrates with customer-controlled vault and secret providers.

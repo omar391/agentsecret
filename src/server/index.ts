@@ -10,6 +10,26 @@ import { NodeAssetsAdapter } from "./assets";
 import { createNodeServer } from "./http";
 import { acquireServerLock } from "./lock";
 import { applyRegistryMigrations, SqliteRegistryDatabase } from "./registry";
+import { CIMD_BODY_LIMIT, type CimdFetch } from "../security/oauth-clients";
+import { pinnedFetch } from "../security/pinned-fetch";
+
+export const fetchCimdDocument: CimdFetch = (url, signal) =>
+  pinnedFetch(
+    url,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "error",
+      signal,
+    },
+    {
+      // resolveExternalClient has already checked the exact HTTPS origin.
+      allowNonStandardPort: true,
+      requireAddressPinning: true,
+      honorDeadline: true,
+      maxResponseBodyBytes: CIMD_BODY_LIMIT,
+    },
+  );
 
 export interface NodeServerOptions {
   dataDir?: string;
@@ -36,6 +56,10 @@ const FORWARDED_ENV = [
   "VAULT_KEYS",
   "VAULT_ACTIVE_KEY",
   "OAUTH_CLIENTS",
+  "CIMD_ALLOWED_HOSTS",
+  "CIMD_ALLOWED_ORIGINS",
+  "CIMD_ADVERTISED_ISSUER",
+  "NODE_TRUSTED_PROXY_IPS",
   "WORKLOAD_TRUST",
   "MCP_AUTH_TOKEN",
   "GITHUB_OAUTH_CLIENT_ID",
@@ -107,6 +131,7 @@ export async function startNodeServer(
       ...(options.env ?? {}),
       DB: registry,
       PUBLIC_ORIGIN: publicOrigin,
+      CIMD_FETCH: fetchCimdDocument,
     } as unknown as Env;
 
     authorityHost = new NodeAuthorityHost({ dataDir, env });

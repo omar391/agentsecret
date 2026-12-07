@@ -236,15 +236,25 @@ export async function readText(
     ignoreBOM: false,
   }).decode(bytes);
 }
-export async function body(request: Request): Promise<Record<string, unknown>> {
+export async function body(
+  request: Request,
+  preserveRepeatedField?: string,
+): Promise<Record<string, unknown>> {
   const text = await readText(request, 64 * 1024);
   try {
     if (
       request.headers
         .get("content-type")
         ?.includes("application/x-www-form-urlencoded")
-    )
-      return Object.fromEntries(new URLSearchParams(text));
+    ) {
+      const params = new URLSearchParams(text);
+      const result = Object.fromEntries<string | string[]>(params);
+      if (preserveRepeatedField !== undefined) {
+        const values = params.getAll(preserveRepeatedField);
+        if (values.length > 1) result[preserveRepeatedField] = values;
+      }
+      return result;
+    }
     const result = JSON.parse(text || "{}");
     if (!result || Array.isArray(result) || typeof result !== "object")
       throw new Error();

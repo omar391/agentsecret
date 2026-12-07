@@ -12,6 +12,25 @@ import { requireCustomerSession } from "../auth/sessions";
 import { findAccountById } from "../registry/store";
 import { verifyProof } from "../../protocol/dpop";
 import {
+  CONNECTOR_ACCESS_PREFIX,
+  CONNECTOR_REFRESH_PREFIX,
+  CONNECTOR_REVIEW_PATH,
+  CONNECTOR_SCOPES,
+  CONNECTOR_SIGN_IN_QUERY,
+  connectorAuthorizationPath,
+  oauthClient,
+  type ConnectorApproval,
+} from "./connector";
+import {
+  externalClientName,
+  externalRedirectMatches,
+  isAllowedCimdId,
+  isDynamicClientId,
+  resolveExternalClient,
+  type ExternalClientBinding,
+  type ExternalClientKind,
+} from "./oauth-clients";
+import {
   body,
   escape,
   hash,
@@ -25,7 +44,11 @@ import {
   tenantId,
 } from "./primitives";
 
-function credentialSink(policy: SecretPolicy): string {
+function credentialSink(policy: SecretPolicy, connector = false): string {
+  if (connector && policy.injectionType === "bearer")
+    return "Authorization header (Bearer)";
+  if (connector && policy.injectionType === "basic")
+    return "Authorization header (Basic)";
   if (policy.injectionType === "header")
     return `header ${policy.headerName || ""}`;
   if (policy.injectionType === "query_param")
@@ -33,6 +56,32 @@ function credentialSink(policy: SecretPolicy): string {
   if (policy.injectionType === "body_placeholder")
     return "one {{AGENTSECRET_SECRET}} request-body placeholder";
   return policy.injectionType;
+}
+
+function validateResource(value: unknown, origin: string): string | undefined {
+  if (value === undefined || value === origin || value === origin + "/mcp")
+    return value;
+  throw new HttpError(400, "invalid_target");
+}
+
+function connectorSignIn(env: Env, url: URL) {
+  const continuation = connectorAuthorizationPath(url.pathname + url.search);
+  if (!continuation) throw new HttpError(400, "invalid_authorization_request");
+  const query =
+    CONNECTOR_SIGN_IN_QUERY + continuation.slice(continuation.indexOf("?") + 1);
+  const providers = [];
+  if (env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET)
+    providers.push(["github", "GitHub"]);
+  if (env.GOOGLE_OIDC_CLIENT_ID && env.GOOGLE_OIDC_CLIENT_SECRET)
+    providers.push(["google", "Google"]);
+  const links = providers.map(
+    ([id, label]) =>
+      `<p><a class="button" href="/auth/${id}${escape(query)}">Sign in with ${label}</a></p>`,
+  );
+  return html(
+    "<h1>Sign in to authorize this connector</h1>" +
+      (links.join("") || "<p>Sign-in is unavailable.</p>"),
+  );
 }
 
 export function validateClient(env: Env, clientId: string, redirect: string) {
@@ -53,17 +102,10 @@ export function validateClient(env: Env, clientId: string, redirect: string) {
     !!url.port
   )
     return;
-  let clients: Record<string, { redirectUris: string[] }> = {};
-  try {
-    clients = JSON.parse(env.OAUTH_CLIENTS || "{}");
-  } catch {
-    throw new HttpError(503, "oauth_clients_unconfigured");
-  }
-  if (
-    url.protocol !== "https:" ||
-    !clients[clientId]?.redirectUris?.includes(redirect)
-  )
+  const client = oauthClient(env, clientId);
+  if (url.protocol !== "https:" || !client?.redirectUris.includes(redirect))
     throw new HttpError(400, "invalid_redirect_uri");
+  return client;
 }
 export async function authorize(
   request: Request,
@@ -73,18 +115,36 @@ export async function authorize(
   const clientId = url.searchParams.get("client_id") || "";
   const redirectUri = url.searchParams.get("redirect_uri") || "";
   const challenge = url.searchParams.get("code_challenge") || "";
-  const state = url.searchParams.get("state") || "";
+  const state = url.searchParams.get("state");
   if (
     url.searchParams.get("response_type") !== "code" ||
     url.searchParams.get("code_challenge_method") !== "S256" ||
     !/^[\w-]{43}$/.test(challenge) ||
-    !state ||
-    state.length > 512
+    (state !== null && (!state || state.length > 512))
   )
     throw new HttpError(400, "invalid_authorization_request");
-  validateClient(env, clientId, redirectUri);
+  let externalKind: ExternalClientKind | undefined;
+  if (clientId !== "agentsecret-cli" && !oauthClient(env, clientId)) {
+    if (isDynamicClientId(clientId)) externalKind = "dynamic";
+    else if (isAllowedCimdId(env, clientId)) externalKind = "cimd";
+  }
+  const client = externalKind
+    ? undefined
+    : validateClient(env, clientId, redirectUri);
   if (request.method !== "GET" && request.method !== "POST")
     throw new HttpError(405, "method_not_allowed");
+  const origin = env.PUBLIC_ORIGIN || url.origin;
+  const resources = url.searchParams.getAll("resource");
+  if (resources.length > 1) throw new HttpError(400, "invalid_target");
+  const resource = validateResource(resources[0], origin);
+  const connector = resource === origin + "/mcp";
+  const connectorClient =
+    externalKind || (client?.connector && clientId !== "agentsecret-cli");
+  if ((connector && !connectorClient) || (externalKind && !connector))
+    throw new HttpError(400, "invalid_target");
+  if (!connector && !state)
+    throw new HttpError(400, "invalid_authorization_request");
+  const audience = connector ? origin + "/mcp" : origin;
   let principal: Principal;
   try {
     principal = await control(request, env);
@@ -92,7 +152,15 @@ export async function authorize(
     // A browser that reaches the consent page without a session is sent to customer sign-in;
     // there is no shared-password browser fallback. The workload credential remains available
     // through its Authorization: Bearer path until workload federation lands.
-    if (request.method === "GET")
+    if (
+      connector &&
+      request.method === "GET" &&
+      !request.headers.has("Authorization") &&
+      error instanceof HttpError &&
+      error.status === 401
+    )
+      return connectorSignIn(env, url);
+    if (request.method === "GET" && !connector)
       return new Response(null, {
         status: 303,
         headers: { Location: "/?view=dashboard", "Cache-Control": "no-store" },
@@ -102,6 +170,27 @@ export async function authorize(
     throw new HttpError(401, "unauthorized");
   }
   requireCustomerSession(principal);
+  let externalClient: ExternalClientBinding | undefined;
+  let externalScopes: string[] | undefined;
+  if (externalKind) {
+    const metadata = await resolveExternalClient(
+      env,
+      clientId,
+      externalKind,
+      principal.tenant,
+    );
+    if (!metadata || !externalRedirectMatches(metadata, redirectUri))
+      throw new HttpError(400, "invalid_redirect_uri");
+    externalClient = {
+      kind: externalKind,
+      name: externalClientName(metadata, clientId),
+    };
+    externalScopes = metadata.scopes;
+  }
+  const scope = url.searchParams.get("scope");
+  const requestedScope = externalScopes
+    ? (scope ?? externalScopes.join(" "))
+    : scope || "secrets:proxy secrets:read";
   const requestDigest = await hash(
     JSON.stringify([
       url.searchParams.get("response_type"),
@@ -110,30 +199,40 @@ export async function authorize(
       challenge,
       url.searchParams.get("code_challenge_method"),
       state,
-      url.searchParams.get("scope") || "secrets:proxy secrets:read",
+      requestedScope,
       url.searchParams.get("aliases") || "",
+      ...(connector ? [audience] : []),
+      ...(externalClient ? [externalClient] : []),
     ]),
   );
-  const requested = (
-    url.searchParams.get("scope") || "secrets:proxy secrets:read"
-  )
-    .split(" ")
-    .filter(Boolean);
+  const requested = requestedScope.split(" ").filter(Boolean);
   if (
     !requested.length ||
     requested.some(
       (scope) =>
-        !["secrets:proxy", "secrets:read", "secrets:write"].includes(scope),
+        !(
+          externalScopes ?? ["secrets:proxy", "secrets:read", "secrets:write"]
+        ).includes(scope),
     )
   )
     throw new HttpError(400, "invalid_scope");
-  const scopes = requested.filter(
+  const permitted = requested.filter(
     (scope) =>
       principal.scopes.includes(scope) || principal.scopes.includes("admin"),
   );
-  if (!scopes.length) throw new HttpError(403, "insufficient_scope");
-  if (requested.includes("secrets:write") && !scopes.includes("secrets:write"))
+  if (!permitted.length) throw new HttpError(403, "insufficient_scope");
+  if (
+    !connector &&
+    requested.includes("secrets:write") &&
+    !permitted.includes("secrets:write")
+  )
     throw new HttpError(403, "insufficient_scope");
+  const scopes = connector
+    ? [...new Set(permitted)].filter((scope) =>
+        CONNECTOR_SCOPES.includes(scope),
+      )
+    : permitted;
+  if (!scopes.length) throw new HttpError(400, "invalid_scope");
   const submitted =
     request.method === "POST"
       ? await body(request.clone() as unknown as Request)
@@ -179,8 +278,10 @@ export async function authorize(
           ? { aliases: clientRequestedAliases }
           : {}),
         clientId,
+        ...(externalClient && { externalClient }),
         scopes,
         requestDigest,
+        connector,
       }),
       env.DB
         ? findAccountById(env.DB, principal.tenant)
@@ -198,25 +299,33 @@ export async function authorize(
       ? showing
           .map(
             (policy) =>
-              `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destination: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy))}; connection: ${escape(connectionLabel(policy.connectionId))}${scopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
+              `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destination: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy, connector))}; connection: ${escape(connectionLabel(policy.connectionId))}${scopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
           )
           .join("")
       : "<li>No currently configured aliases</li>";
     const initialAliases =
       url.searchParams.get("aliases") || showing.map((p) => p.alias).join(",");
+    const reviewTerms =
+      "Review each alias, destination, method, credential sink, and vault connection.";
+    const terms = connector
+      ? `</p><p>Bearer connector access lasts up to 30 days. It can list selected aliases and send requests within their policies after first-use approval. You can revoke it in the dashboard or through the connector grants API.</p><p>${reviewTerms}`
+      : ` Expires within one hour and no later than this sign-in session.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`;
+    const clientName = externalClient?.name || client?.name || clientId;
+    const verification = externalClient ? "<p>Unverified client</p>" : "";
     return html(
-      `<h1>Authorize ${escape(clientId)}</h1><p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}. Expires within one hour and no later than this sign-in session.</p><p>Review each alias, destination, method, credential sink, and vault connection. Secret write is limited to the separately approved create, update, and delete actions shown for each alias. Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label><button>Authorize client</button></form>`,
+      `<h1>Authorize ${escape(Array.from(clientName).slice(0, 120).join(""))}</h1><p>Redirect host: ${escape(new URL(redirectUri).host)}</p>${verification}<p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}.${terms} Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label><button>Authorize client</button></form>`,
     );
   }
   sameOrigin(request, true);
   const grant: Grant = {
     kind: "code",
     status: "approved",
-    audience: env.PUBLIC_ORIGIN || url.origin,
+    audience,
     exp: Math.min(now() + 300, principal.exp),
     sessionExp: Math.min(now() + 3600, principal.exp),
     clientId,
     redirectUri,
+    ...(externalClient && { externalClient }),
     challenge,
     scopes,
     aliases,
@@ -230,10 +339,21 @@ export async function authorize(
     grant,
     consentKey: String(submitted.consent_id || ""),
     requestDigest,
+    connector,
   });
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
-  target.searchParams.set("state", state);
+  if (state !== null) target.searchParams.set("state", state);
+  if (connector) {
+    const callback = target.toString();
+    const response = html(
+      `<h1>Connector authorized</h1><p><a class="button" href="${escape(callback)}">Return to connector</a></p>`,
+    );
+    // Start a separate navigation from this document, outside the form submission.
+    response.headers.set("Refresh", "0; url=" + callback);
+    response.headers.set("Referrer-Policy", "no-referrer");
+    return response;
+  }
   return new Response(null, {
     status: 302,
     headers: {
@@ -244,8 +364,41 @@ export async function authorize(
   });
 }
 export async function token(request: Request, env: Env): Promise<Response> {
-  const input = await body(request);
+  const input = await body(request, "resource");
+  const origin = env.PUBLIC_ORIGIN || new URL(request.url).origin;
   const type = input.grant_type;
+  const usesClientAuthentication =
+    request.headers.has("Authorization") ||
+    ["client_secret", "client_assertion", "client_assertion_type"].some(
+      (field) => Object.hasOwn(input, field),
+    );
+  if (type === "refresh_token") {
+    const resource = validateResource(input.resource, origin);
+    if (request.headers.has("DPoP"))
+      throw new HttpError(400, "invalid_dpop_proof");
+    if (resource !== undefined && resource !== origin + "/mcp")
+      throw new HttpError(400, "invalid_target");
+    let tenant: string;
+    try {
+      tenant = referenceTenant(input.refresh_token, CONNECTOR_REFRESH_PREFIX);
+    } catch {
+      throw new HttpError(400, "invalid_grant");
+    }
+    try {
+      return await connectorTokens(env, tenant, {
+        op: "rotate_connector_refresh",
+        refreshHash: await hash(input.refresh_token as string),
+        clientId: input.client_id,
+        audience: origin + "/mcp",
+        scope: input.scope,
+        usesClientAuthentication,
+      });
+    } catch (error) {
+      if (error instanceof HttpError && [401, 403, 410].includes(error.status))
+        throw new HttpError(400, "invalid_grant");
+      throw error;
+    }
+  }
   if (
     type !== "authorization_code" &&
     type !== "urn:ietf:params:oauth:grant-type:device_code"
@@ -263,14 +416,25 @@ export async function token(request: Request, env: Env): Promise<Response> {
     op: "peek_grant",
     hash: digest,
   });
-  if (
-    !grant ||
-    grant.exp <= now() ||
-    grant.audience !== (env.PUBLIC_ORIGIN || new URL(request.url).origin)
-  )
+  if (!grant || grant.exp <= now()) throw new HttpError(400, "invalid_grant");
+  if (grant.externalClient && usesClientAuthentication)
+    throw new HttpError(400, "invalid_client");
+  const connector =
+    type === "authorization_code" &&
+    grant.kind === "code" &&
+    grant.connectorPolicyRevisions !== undefined;
+  if (grant.audience !== (connector ? origin + "/mcp" : origin))
     throw new HttpError(400, "invalid_grant");
-  const proof = await verifyProof(request);
-  if (grant.jkt && grant.jkt !== proof.jkt)
+  if (
+    type === "authorization_code" &&
+    input.resource !== undefined &&
+    input.resource !== grant.audience
+  )
+    throw new HttpError(400, "invalid_target");
+  if (connector && request.headers.has("DPoP"))
+    throw new HttpError(400, "invalid_dpop_proof");
+  const proof = connector ? undefined : await verifyProof(request);
+  if (grant.jkt && grant.jkt !== proof?.jkt)
     throw new HttpError(400, "invalid_dpop_proof");
   if (type === "authorization_code") {
     const verifier = input.code_verifier;
@@ -283,6 +447,26 @@ export async function token(request: Request, env: Env): Promise<Response> {
       (await hash(verifier)) !== grant.challenge
     )
       throw new HttpError(400, "invalid_grant");
+    if (connector) {
+      if (input.scope !== undefined) {
+        if (typeof input.scope !== "string")
+          throw new HttpError(400, "invalid_scope");
+        const scopes = new Set(input.scope.trim().split(/ +/));
+        if (
+          scopes.size !== grant.scopes.length ||
+          grant.scopes.some((scope) => !scopes.has(scope))
+        )
+          throw new HttpError(400, "invalid_scope");
+      }
+      return connectorTokens(env, tenant, {
+        op: "redeem",
+        hash: digest,
+        expected: JSON.stringify(grant),
+        connector: true,
+        grantId: random(32),
+        audience: origin + "/mcp",
+      });
+    }
   } else {
     if (grant.kind !== "device" || input.client_id !== grant.clientId)
       throw new HttpError(400, "invalid_grant");
@@ -295,6 +479,7 @@ export async function token(request: Request, env: Env): Promise<Response> {
       return json({ error }, 400);
     }
   }
+  if (!proof) throw new HttpError(400, "invalid_dpop_proof");
   const accessToken = reference("as2", tenant);
   const session: Session = {
     tenant,
@@ -321,6 +506,113 @@ export async function token(request: Request, env: Env): Promise<Response> {
     scope: issued.scopes.join(" "),
     assigned_aliases: issued.aliases,
   });
+}
+
+async function connectorTokens(
+  env: Env,
+  tenant: string,
+  command: { op: string; [key: string]: unknown },
+): Promise<Response> {
+  const accessToken = reference(CONNECTOR_ACCESS_PREFIX, tenant);
+  const refreshToken = reference(CONNECTOR_REFRESH_PREFIX, tenant);
+  const issued = await authority<Session | null>(env, tenant, {
+    ...command,
+    tokenHash: await hash(accessToken),
+    nextRefreshHash: await hash(refreshToken),
+  });
+  if (!issued) throw new HttpError(400, "invalid_grant");
+  return json({
+    access_token: accessToken,
+    token_type: "Bearer",
+    expires_in: Math.max(0, issued.exp - now()),
+    refresh_token: refreshToken,
+    scope: issued.scopes.join(" "),
+    assigned_aliases: issued.aliases,
+  });
+}
+
+export async function revokeConnectorToken(
+  env: Env,
+  origin: string,
+  input: Record<string, unknown>,
+): Promise<Response> {
+  const { token, client_id: clientId } = input;
+  if (
+    typeof token !== "string" ||
+    !token ||
+    typeof clientId !== "string" ||
+    !clientId ||
+    Object.hasOwn(input, "grantId")
+  )
+    throw new HttpError(400, "invalid_request");
+  if (token.startsWith(CONNECTOR_ACCESS_PREFIX + "."))
+    throw new HttpError(400, "unsupported_token_type");
+  try {
+    const tenant = referenceTenant(token, CONNECTOR_REFRESH_PREFIX);
+    await authority(env, tenant, {
+      op: "revoke_connector_refresh",
+      refreshHash: await hash(token),
+      clientId,
+      audience: origin + "/mcp",
+    });
+  } catch (error) {
+    if (
+      !(error instanceof HttpError) ||
+      ![401, 403, 410].includes(error.status)
+    )
+      throw error;
+  }
+  // Revocation is idempotent and does not disclose whether the token exists.
+  return new Response(null, { headers: { "Cache-Control": "no-store" } });
+}
+
+export async function connectorReview(
+  request: Request,
+  env: Env,
+  principal: Principal,
+): Promise<Response> {
+  const id = new URL(request.url).searchParams.get("id");
+  if (!id || !/^[\w-]{43}$/.test(id))
+    throw new HttpError(404, "approval_not_found");
+  if (request.method === "POST") {
+    sameOrigin(request, true);
+    if (request.headers.get("Sec-Fetch-Site") === "cross-site")
+      throw new HttpError(403, "origin_denied");
+    const input = await body(request);
+    if (input.decision !== "approved" && input.decision !== "denied")
+      throw new HttpError(400, "invalid_approval_decision");
+    await authority(env, principal.tenant, {
+      op: "decide_connector_approval",
+      principal,
+      id,
+      decision: input.decision,
+      consentKey: input.consent_id,
+    });
+    return html(
+      input.decision === "approved"
+        ? "<h1>Connector request approved</h1><p>The connector can retry its request.</p>"
+        : "<h1>Connector request denied</h1>",
+    );
+  }
+  const { approval, clientName, unverifiedClient, policy, consentId } =
+    await authority<{
+      approval: ConnectorApproval;
+      clientName: string;
+      unverifiedClient?: { id: string; callbackOrigin: string };
+      policy: SecretPolicy;
+      consentId: string | null;
+    }>(env, principal.tenant, {
+      op: "review_connector_approval",
+      principal,
+      id,
+    });
+  const form =
+    approval.status === "pending"
+      ? `<p>Approval applies to this alias for the current policy revision. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
+      : `<p>This connector request was ${approval.status}.</p>`;
+  return html(
+    `<h1>Review connector request</h1><ul><li>Client <strong>${escape(clientName)}</strong></li>${unverifiedClient ? `<li>Unverified client. Client ID: ${escape(unverifiedClient.id)}. Callback origin: ${escape(unverifiedClient.callbackOrigin)}</li>` : ""}<li>Alias <strong>${escape(approval.alias)}</strong></li><li>Destination <strong>${escape(approval.origin)}</strong></li><li>Method <strong>${escape(approval.method)}</strong></li><li>Credential sink <strong>${escape(credentialSink(policy, true))}</strong></li></ul>${form}`,
+  );
 }
 export async function deviceCode(
   request: Request,

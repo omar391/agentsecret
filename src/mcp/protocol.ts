@@ -67,6 +67,11 @@ const connectionProviderForStore = {
   lastpass: null,
 } as const;
 
+const connectorTools = tools.filter(
+  ({ name }) =>
+    name === "list_available_secrets" || name === "proxy_http_request",
+);
+
 function recordValue(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -155,10 +160,15 @@ export async function mcp(
       result = {};
       break;
     case "tools/list":
-      result = { tools };
+      result = { tools: principal.connectorGrantId ? connectorTools : tools };
       break;
     case "tools/call": {
       try {
+        if (
+          principal.connectorGrantId &&
+          !connectorTools.some(({ name }) => name === params.name)
+        )
+          throw new HttpError(403, "tool_forbidden");
         const args = params.arguments === undefined ? {} : params.arguments;
         if (!recordValue(args))
           throw new HttpError(400, "invalid_tool_arguments");
@@ -952,6 +962,21 @@ export async function mcp(
           });
         result = { content: [{ type: "text", text: JSON.stringify(value) }] };
       } catch (error) {
+        if (
+          principal.connectorGrantId &&
+          params.name === "proxy_http_request" &&
+          error instanceof HttpError &&
+          error.status === 403 &&
+          error.code === "insufficient_scope"
+        ) {
+          const origin = env.PUBLIC_ORIGIN || new URL(request.url).origin;
+          const response = json({ error: error.code }, 403);
+          response.headers.set(
+            "WWW-Authenticate",
+            `Bearer error="insufficient_scope", scope="secrets:proxy", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+          );
+          return response;
+        }
         result = {
           isError: true,
           content: [

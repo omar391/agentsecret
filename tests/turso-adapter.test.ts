@@ -8,6 +8,14 @@ import {
   withRegistryDatabase,
 } from "../src/registry/database";
 import type { Env } from "../src/types";
+import {
+  findRegistration,
+  insertRegistration,
+  limitRegistrations,
+  REGISTRATION_RATE_LIMIT,
+  REGISTRATION_TTL,
+  renewRegistration,
+} from "../src/registry/oauth-clients";
 import { applyMigrations } from "../scripts/migrate-turso.mjs";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -164,6 +172,72 @@ test("Turso registry batches are atomic on statement failure", async () => {
   }
 });
 
+test("Turso registry runs registration admission, live lookup and expiry renewal", async (t) => {
+  const client = createClient({ url: "file::memory:", intMode: "number" });
+  t.after(() => client.close());
+  await applyMigrations(client, resolve(process.cwd(), "migrations"));
+  const db = createRegistryDatabase(client);
+  t.mock.method(Date, "now", () => 0);
+  for (let i = 0; i < REGISTRATION_RATE_LIMIT; i++)
+    await limitRegistrations(db, "192.0.2.1");
+  await assert.rejects(limitRegistrations(db, "192.0.2.1"), /rate_limited/);
+  await limitRegistrations(db, "192.0.2.2");
+  const { rows: buckets } = await client.execute(
+    "SELECT bucket, unixepoch() / 60 AS current FROM oauth_client_registration_rate",
+  );
+  assert.equal(buckets.length, 2);
+  for (const row of buckets)
+    assert.ok(
+      Number(row.current) - Number(row.bucket) <= 1 && Number(row.bucket) > 0,
+    );
+  const metadata = {
+    redirectUris: ["http://127.0.0.1/callback"],
+    scopes: ["secrets:read"],
+  };
+  await insertRegistration(db, "synthetic", metadata, "192.0.2.1");
+  const expiry = async () =>
+    (
+      await client.execute(
+        "SELECT expires_at - unixepoch() AS remaining FROM oauth_client_registrations WHERE client_id = 'synthetic'",
+      )
+    ).rows[0]?.remaining;
+  assert.ok(Number(await expiry()) >= REGISTRATION_TTL - 1);
+  await client.execute(
+    "UPDATE oauth_client_registrations SET expires_at = unixepoch() + 60",
+  );
+  assert.deepEqual(await findRegistration(db, "synthetic"), metadata);
+  assert.equal(await renewRegistration(db, "synthetic"), true);
+  assert.ok(Number(await expiry()) >= REGISTRATION_TTL - 1);
+  await client.execute(
+    "UPDATE oauth_client_registrations SET expires_at = unixepoch()",
+  );
+  assert.equal(await findRegistration(db, "synthetic"), undefined);
+  assert.equal(await renewRegistration(db, "synthetic"), false);
+});
+
+test("Turso rollback keeps the forward migration bundle for an upgraded database", async (t) => {
+  const client = createClient({ url: "file::memory:", intMode: "number" });
+  t.after(() => client.close());
+  const oldBundle = await mkdtemp(
+    join(tmpdir(), "agentsecret-turso-old-bundle-"),
+  );
+  t.after(() => rm(oldBundle, { recursive: true, force: true }));
+  const migrations = resolve(process.cwd(), "migrations");
+  const applied = await applyMigrations(client, migrations);
+  for (const id of applied.slice(0, -1)) {
+    const name = id + ".sql";
+    await writeFile(
+      join(oldBundle, name),
+      await readFile(join(migrations, name)),
+    );
+  }
+  await assert.rejects(
+    applyMigrations(client, oldBundle),
+    /unknown_turso_migration_record/,
+  );
+  assert.deepEqual(await applyMigrations(client, migrations), []);
+});
+
 test("Turso migration runner applies the checked-in schema once", async () => {
   const client = createClient({ url: "file::memory:", intMode: "number" });
   try {
@@ -176,6 +250,7 @@ test("Turso migration runner applies the checked-in schema once", async () => {
       "0004_oauth_transactions",
       "0005_oauth_link_sessions",
       "0006_account_onboarding",
+      "0007_oauth_client_registrations",
     ]);
 
     const tables = await client.execute(
@@ -187,6 +262,8 @@ test("Turso migration runner applies the checked-in schema once", async () => {
       "identities",
       "oauth_transactions",
       "account_onboarding",
+      "oauth_client_registrations",
+      "oauth_client_registration_rate",
       "account_tombstones",
       "agentsecret_migrations",
     ])

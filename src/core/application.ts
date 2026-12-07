@@ -16,14 +16,28 @@
 import type { Env, Principal, SecretPolicy } from "../types";
 import { authority } from "../state/authority-kernel";
 export { authority };
-import { authenticate, control, sameOrigin } from "../security/auth";
+import {
+  authenticate,
+  authorizationCredential,
+  control,
+  matchesBootstrap,
+  sameOrigin,
+} from "../security/auth";
 import {
   authorize,
   token,
   deviceCode,
   approveDevice,
   deviceReview,
+  connectorReview,
+  revokeConnectorToken,
 } from "../security/oauth";
+import {
+  CONNECTOR_ACCESS_PREFIX,
+  CONNECTOR_REVIEW_PATH,
+  CONNECTOR_SCOPES,
+} from "../security/connector";
+import { cimdAdvertised, registerClient } from "../security/oauth-clients";
 import { federate } from "../security/oidc";
 import { verifyProof } from "../../protocol/dpop";
 import {
@@ -55,6 +69,7 @@ import {
   refreshSession,
   requireCustomerSession,
   sessionCookie,
+  sessionCookieValue,
 } from "../auth/sessions";
 import {
   encryptConfig,
@@ -154,6 +169,8 @@ export interface ApplicationRequest {
   request: Request;
   env: Env;
   adapters: HostAdapters;
+  /** Trusted transport peer or a client IP supplied by the host's trusted ingress. */
+  clientIp?: string;
 }
 
 function capabilitiesForVaultProvider(provider: unknown) {
@@ -879,16 +896,20 @@ async function localCompanionDelete(
   return json(completed);
 }
 
-function metadata(origin: string) {
+function metadata(origin: string, env: Env) {
   return {
     issuer: origin,
     authorization_endpoint: origin + "/oauth/authorize",
     token_endpoint: origin + "/oauth/token",
+    registration_endpoint: origin + "/oauth/register",
+    client_id_metadata_document_supported: cimdAdvertised(env, origin),
     device_authorization_endpoint: origin + "/oauth/device/code",
     revocation_endpoint: origin + "/oauth/revoke",
+    revocation_endpoint_auth_methods_supported: ["none"],
     response_types_supported: ["code"],
     grant_types_supported: [
       "authorization_code",
+      "refresh_token",
       "urn:ietf:params:oauth:grant-type:device_code",
     ],
     code_challenge_methods_supported: ["S256"],
@@ -902,6 +923,7 @@ async function routes(
   request: Request,
   env: Env,
   adapters: HostAdapters,
+  clientIp?: string,
 ): Promise<Response> {
   const ctx: BackgroundContext = {
     waitUntil: (promise) => adapters.background.waitUntil(promise),
@@ -909,6 +931,16 @@ async function routes(
   const url = new URL(request.url);
   const path = url.pathname;
   const origin = env.PUBLIC_ORIGIN || url.origin;
+  const authorization = request.headers.get("Authorization");
+  const presentedToken = /^(?:Bearer|DPoP) (.+)$/i.exec(
+    authorization || "",
+  )?.[1];
+  if (
+    path !== "/mcp" &&
+    presentedToken?.startsWith(CONNECTOR_ACCESS_PREFIX + ".") &&
+    !matchesBootstrap(env, presentedToken)
+  )
+    throw new HttpError(401, "invalid_token");
   sameOrigin(request);
   if (request.method === "OPTIONS")
     return new Response(null, {
@@ -934,17 +966,51 @@ async function routes(
       billing: false,
     });
   if (path === "/.well-known/oauth-authorization-server")
-    return json(metadata(origin));
-  if (path === "/.well-known/oauth-protected-resource")
+    return json(metadata(origin, env));
+  if (
+    path === "/.well-known/oauth-protected-resource" ||
+    path === "/.well-known/oauth-protected-resource/mcp"
+  ) {
+    const mcpResource = path.endsWith("/mcp");
     return json({
-      resource: origin,
+      resource: mcpResource ? origin + "/mcp" : origin,
       authorization_servers: [origin],
-      scopes_supported: ["secrets:proxy", "secrets:read", "secrets:write"],
+      scopes_supported: mcpResource
+        ? CONNECTOR_SCOPES
+        : ["secrets:proxy", "secrets:read", "secrets:write"],
       bearer_methods_supported: ["header"],
     });
+  }
   if (path === "/oauth/authorize") return authorize(request, env, url);
+  if (path === "/oauth/register" && request.method === "POST")
+    return registerClient(request, env, clientIp);
   if (path === "/oauth/token" && request.method === "POST")
     return token(request, env);
+  if (
+    path === CONNECTOR_REVIEW_PATH &&
+    request.method === "GET" &&
+    !request.headers.has("Authorization") &&
+    !sessionCookieValue(request)
+  )
+    return html(
+      '<h1>Review connector request</h1><p>Sign in to AgentSecret, then reopen the approval link.</p><a class="button" href="/?view=dashboard">Sign in</a>',
+    );
+  if (
+    path === CONNECTOR_REVIEW_PATH &&
+    ["GET", "POST"].includes(request.method)
+  )
+    return customerRoute(request, env, ({ principal }) =>
+      connectorReview(request, env, principal),
+    );
+  if (path === "/api/user/connector-grants" && request.method === "GET")
+    return customerRoute(request, env, async ({ principal }) =>
+      json({
+        grants: await authority(env, principal.tenant, {
+          op: "list_connector_grants",
+          principal,
+        }),
+      }),
+    );
   if (path === "/oauth/device/code" && request.method === "POST")
     return deviceCode(request, env);
   if (path === "/oauth/token/oidc" && request.method === "POST")
@@ -2153,8 +2219,10 @@ async function routes(
     // session; `/oauth/revoke` is the agent-facing AS endpoint and keeps accepting any control
     // principal (a CLI revoking a grant it holds). Neither can name another account: the tenant is
     // the principal's, so a bootstrap credential only ever touches its own legacy tenant.
-    const revoke = async (principal: Principal) => {
-      const input = await body(request);
+    const revoke = async (
+      principal: Principal,
+      input: Record<string, unknown>,
+    ) => {
       if (
         input.grantId &&
         (typeof input.grantId !== "string" ||
@@ -2169,8 +2237,13 @@ async function routes(
       return json({ success: true });
     };
     if (path === "/api/user/revoke")
-      return customerRoute(request, env, ({ principal }) => revoke(principal));
-    return revoke(await control(request, env));
+      return customerRoute(request, env, async ({ principal }) =>
+        revoke(principal, await body(request)),
+      );
+    const input = await body(request, "token");
+    if (Object.hasOwn(input, "token"))
+      return revokeConnectorToken(env, origin, input);
+    return revoke(await control(request, env), input);
   }
   if (
     path.startsWith("/api/") ||
@@ -2207,16 +2280,33 @@ export async function handleApplicationRequest(
         };
       },
     } as Env["SECURITY"];
-    return await routes(input.request, env, input.adapters);
+    return await routes(input.request, env, input.adapters, input.clientIp);
   } catch (error) {
     const httpError =
       error instanceof HttpError ? error : new HttpError(500, "internal_error");
     const response = json({ error: httpError.code }, httpError.status);
-    if (httpError.status === 401)
-      response.headers.set(
-        "WWW-Authenticate",
-        `DPoP resource_metadata="${env.PUBLIC_ORIGIN || new URL(input.request.url).origin}/.well-known/oauth-protected-resource"`,
-      );
+    if (httpError.status === 401) {
+      const url = new URL(input.request.url);
+      const metadata =
+        (env.PUBLIC_ORIGIN || url.origin) +
+        "/.well-known/oauth-protected-resource";
+      const dpop = `DPoP resource_metadata="${metadata}"`;
+      if (url.pathname === "/mcp") {
+        const bearer = `Bearer resource_metadata="${metadata}/mcp"`;
+        const credential = authorizationCredential(
+          input.request.headers.get("Authorization"),
+        );
+        const preferDpop =
+          !credential?.token.startsWith(CONNECTOR_ACCESS_PREFIX + ".") &&
+          (input.request.headers.has("DPoP") ||
+            credential?.scheme === "dpop" ||
+            credential?.token.startsWith("as2."));
+        response.headers.set(
+          "WWW-Authenticate",
+          preferDpop ? `${dpop}, ${bearer}` : `${bearer}, ${dpop}`,
+        );
+      } else response.headers.set("WWW-Authenticate", dpop);
+    }
     return response;
   }
 }

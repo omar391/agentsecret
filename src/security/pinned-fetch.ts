@@ -27,7 +27,13 @@ type TlsSocket = import("node:tls").TLSSocket;
 export async function pinnedFetch(
   urlText: string,
   init: RequestInit,
-  options: { allowNonStandardPort?: boolean } = {},
+  options: {
+    allowNonStandardPort?: boolean;
+    beforeSend?: () => void;
+    requireAddressPinning?: boolean;
+    honorDeadline?: boolean;
+    maxResponseBodyBytes?: number;
+  } = {},
 ): Promise<Response> {
   const url = new URL(urlText);
   const port = url.port ? Number(url.port) : 443;
@@ -45,14 +51,35 @@ export async function pinnedFetch(
     throw new Error("unsupported_pinned_target");
   }
 
+  const signal = options.honorDeadline ? (init.signal ?? undefined) : undefined;
+  signal?.throwIfAborted();
   const literal = normalizeIpLiteral(url.hostname);
   const addresses = literal
     ? [literal]
-    : await resolvePublicAddresses(url.hostname);
-  if (isWorkersRuntime()) return workersFetch(url, init);
+    : await resolvePublicAddresses(url.hostname, signal);
+  if (
+    options.requireAddressPinning &&
+    addresses.some(
+      (address) =>
+        address.includes(":") &&
+        !/^[23]/.test(new URL(`https://[${address}]/`).hostname.slice(1)),
+    )
+  )
+    throw new Error("unsafe_dns_answer");
+  signal?.throwIfAborted();
+  if (!options.requireAddressPinning && isWorkersRuntime())
+    return workersFetch(url, init, fetch, options.beforeSend);
   // Do not retry another address after a request may have reached the origin:
   // a lost or malformed response can follow a committed mutation.
-  return requestPinnedAddress(url, init, addresses[0], port);
+  return requestPinnedAddress(
+    url,
+    init,
+    addresses[0],
+    port,
+    options.beforeSend,
+    options.maxResponseBodyBytes ?? MAX_RESPONSE_BODY_BYTES,
+    signal,
+  );
 }
 
 /** True on the Cloudflare Workers runtime (workerd), false on Node. */
@@ -76,11 +103,13 @@ export async function workersFetch(
   url: URL,
   init: RequestInit,
   transport: typeof fetch = fetch,
+  beforeSend?: () => void,
 ): Promise<Response> {
   const { method, headers, body } = checkedRequest(url, init);
   headers.delete("Host");
   headers.delete("Connection");
   headers.delete("Content-Length");
+  beforeSend?.();
   const response = await transport(url.toString(), {
     method,
     headers,
@@ -150,7 +179,10 @@ function normalizeIpLiteral(hostname: string): string | undefined {
   return undefined;
 }
 
-async function resolvePublicAddresses(hostname: string): Promise<string[]> {
+async function resolvePublicAddresses(
+  hostname: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
   const queries = await Promise.all(
     (["A", "AAAA"] as const).map(async (type) => {
       const query = new URL(DNS_JSON_ENDPOINT);
@@ -161,7 +193,7 @@ async function resolvePublicAddresses(hostname: string): Promise<string[]> {
         headers: { Accept: "application/dns-json" },
         redirect: "manual",
         cache: "no-store",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (response.status !== 200) {
         await response.body?.cancel();
@@ -281,6 +313,9 @@ function requestPinnedAddress(
   init: RequestInit,
   address: string,
   port: number,
+  beforeSend?: () => void,
+  bodyLimit = MAX_RESPONSE_BODY_BYTES,
+  signal?: AbortSignal,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -288,16 +323,20 @@ function requestPinnedAddress(
     let dataEvents = 0;
     let ended = false;
     let socket: TlsSocket;
+    const abort = () => finish(new Error("upstream_timeout"));
 
     const finish = (error?: unknown, response?: Response) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", abort);
       socket?.destroy();
       if (error) reject(error);
       else resolve(response!);
     };
 
     try {
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", abort, { once: true });
       socket = tlsConnect(
         {
           host: address,
@@ -310,6 +349,7 @@ function requestPinnedAddress(
           timeout: REQUEST_TIMEOUT_MS,
         },
         () => {
+          if (settled) return;
           if (
             !socket.authorized ||
             (socket.alpnProtocol && socket.alpnProtocol !== "http/1.1")
@@ -318,7 +358,9 @@ function requestPinnedAddress(
             return;
           }
           try {
-            socket.write(serializeRequest(url, init));
+            const request = serializeRequest(url, init);
+            beforeSend?.();
+            socket.write(request);
           } catch (error) {
             finish(error);
           }
@@ -336,14 +378,19 @@ function requestPinnedAddress(
         }
         if (
           received.byteLength + chunk.byteLength >
-          MAX_RESPONSE_HEADER_BYTES + MAX_RESPONSE_BODY_BYTES + 16_384
+          MAX_RESPONSE_HEADER_BYTES + bodyLimit + 16_384
         ) {
           finish(new Error("upstream_response_too_large"));
           return;
         }
         received = concat(received, chunk);
         try {
-          const parsed = parseHttpResponse(received, ended, init.method);
+          const parsed = parseHttpResponse(
+            received,
+            ended,
+            init.method,
+            bodyLimit,
+          );
           if (parsed) finish(undefined, parsed);
         } catch (error) {
           finish(error);
@@ -352,7 +399,12 @@ function requestPinnedAddress(
       socket.on("end", () => {
         ended = true;
         try {
-          const parsed = parseHttpResponse(received, true, init.method);
+          const parsed = parseHttpResponse(
+            received,
+            true,
+            init.method,
+            bodyLimit,
+          );
           if (!parsed) finish(new Error("truncated_upstream_response"));
           else finish(undefined, parsed);
         } catch (error) {
@@ -416,6 +468,7 @@ export function parseHttpResponse(
   bytes: Uint8Array,
   ended: boolean,
   method = "GET",
+  bodyLimit = MAX_RESPONSE_BODY_BYTES,
 ): Response | undefined {
   const headerEnd = indexOfBytes(bytes, [13, 10, 13, 10]);
   if (headerEnd < 0) {
@@ -466,7 +519,7 @@ export function parseHttpResponse(
       if (contentLength !== undefined || !/^\d{1,9}$/.test(value))
         throw new Error("invalid_upstream_framing");
       contentLength = Number(value);
-      if (contentLength > MAX_RESPONSE_BODY_BYTES)
+      if (contentLength > bodyLimit)
         throw new Error("upstream_response_too_large");
     } else if (lower === "transfer-encoding") {
       if (transferEncoding !== undefined)
@@ -489,7 +542,7 @@ export function parseHttpResponse(
 
   let body: Uint8Array | undefined;
   if (transferEncoding === "chunked") {
-    body = decodeChunkedBody(bodyBytes, ended);
+    body = decodeChunkedBody(bodyBytes, ended, bodyLimit);
     if (!body) return undefined;
   } else if (contentLength !== undefined) {
     if (bodyBytes.byteLength < contentLength) {
@@ -500,9 +553,9 @@ export function parseHttpResponse(
       throw new Error("invalid_upstream_framing");
     body = bodyBytes;
   } else {
-    if (!ended) return undefined;
-    if (bodyBytes.byteLength > MAX_RESPONSE_BODY_BYTES)
+    if (bodyBytes.byteLength > bodyLimit)
       throw new Error("upstream_response_too_large");
+    if (!ended) return undefined;
     body = bodyBytes;
   }
   return new Response(body === undefined ? null : new Uint8Array(body).buffer, {
@@ -514,6 +567,7 @@ export function parseHttpResponse(
 function decodeChunkedBody(
   bytes: Uint8Array,
   ended: boolean,
+  bodyLimit: number,
 ): Uint8Array | undefined {
   const output: Uint8Array[] = [];
   let offset = 0;
@@ -551,7 +605,7 @@ function decodeChunkedBody(
       return concatMany(output);
     }
     if (++chunks > 4096) throw new Error("upstream_response_fragmented");
-    if (size + length > MAX_RESPONSE_BODY_BYTES)
+    if (size + length > bodyLimit)
       throw new Error("upstream_response_too_large");
     if (bytes.byteLength < offset + length + 2) {
       if (ended) throw new Error("truncated_upstream_body");

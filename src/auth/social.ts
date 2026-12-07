@@ -2,6 +2,10 @@ import type { Env, Principal, Session } from "../types";
 import { control } from "../security/auth";
 import { authority } from "../state/authority-kernel";
 import type { RegistryDatabase } from "../registry/database";
+import {
+  CONNECTOR_SIGN_IN_QUERY,
+  connectorAuthorizationPath,
+} from "../security/connector";
 import { HttpError, hash, now, random } from "../security/primitives";
 import {
   requireCustomerSession,
@@ -34,7 +38,6 @@ import {
 } from "./transactions";
 
 const TRANSACTION_COOKIE_PREFIX = "agentsecret_oauth_";
-/** Fixed, parameter-free destination: nothing the provider returned is reflected into a URL. */
 const POST_LOGIN_LOCATION = "/?view=dashboard";
 
 export type SocialPhase = "start" | "callback";
@@ -150,13 +153,21 @@ export async function socialStart(
   // Configured first: an unconfigured provider fails closed before touching any storage.
   const config = providerConfig(env, provider, origin);
   const db = requireDb(env);
+  const connectorResume = url.search.startsWith(CONNECTOR_SIGN_IN_QUERY);
+  const connectorReturnTo = connectorResume
+    ? connectorAuthorizationPath(
+        "/oauth/authorize?" + url.search.slice(CONNECTOR_SIGN_IN_QUERY.length),
+      )
+    : undefined;
+  if (connectorResume && !connectorReturnTo)
+    throw new HttpError(400, "invalid_authorization_request");
 
   // A link is only ever started from an authenticated customer session, and the account it will
   // link into is recorded with that session's own digest as one value, so the row and its binding
   // cannot be written apart. The account is the authority; the session digest is the proof that
   // whoever completes the link is the session that asked for it. Everything else is a sign-in.
   let link: { accountId: string; sessionHash: string } | null = null;
-  if (url.searchParams.get("link") === "1") {
+  if (!connectorResume && url.searchParams.get("link") === "1") {
     // The session cookie is `Lax`, so a browser attaches it to a cross-site top-level GET. That
     // makes this the one authenticated GET that writes, so a link may only be started by the
     // customer's own navigation: `Sec-Fetch-Site` is set by the browser and cannot be forged by a
@@ -189,6 +200,7 @@ export async function socialStart(
     redirectUri: config.redirectUri,
     codeVerifier,
     nonce,
+    connectorReturnTo,
     link,
     expiresAt: now() + TRANSACTION_TTL_SECONDS,
   });
@@ -311,8 +323,12 @@ export async function socialCallback(
     profile: { name: identity.name, avatarUrl: identity.avatarUrl },
   });
   const session = await signInSession(env, origin, result.account.id);
-  return redirect(POST_LOGIN_LOCATION, [
-    sessionCookie(session, SESSION_TTL_SECONDS),
-    transactionCookie(provider, "", 0),
-  ]);
+  return redirect(
+    connectorAuthorizationPath(transaction.connectorReturnTo) ??
+      POST_LOGIN_LOCATION,
+    [
+      sessionCookie(session, SESSION_TTL_SECONDS),
+      transactionCookie(provider, "", 0),
+    ],
+  );
 }

@@ -15,6 +15,7 @@ export interface NewTransaction {
   redirectUri: string;
   codeVerifier: string | null;
   nonce: string | null;
+  connectorReturnTo?: string;
   /**
    * `null` for a sign-in. A linking request carries the account it will link into *and* the session
    * that started it as one value, because they are one authority: the row records the account and
@@ -47,6 +48,7 @@ interface TransactionRow {
   created_at: number;
   expires_at: number;
   consumed_at: number | null;
+  connector_return_to?: string | null;
 }
 
 /** Authorization requests are short-lived: ten minutes is one browser interaction, not a session. */
@@ -63,6 +65,7 @@ function mapRow(row: TransactionRow): OAuthTransaction {
     codeVerifier: row.code_verifier,
     nonce: row.nonce,
     linkAccountId: row.link_account_id,
+    connectorReturnTo: row.connector_return_to ?? undefined,
     expiresAt: Number(row.expires_at),
   };
 }
@@ -118,6 +121,14 @@ export async function createTransaction(
           "INSERT INTO oauth_link_sessions (state_hash, session_hash) VALUES (?, ?)",
         )
         .bind(transaction.stateHash, transaction.link.sessionHash),
+    );
+  if (transaction.connectorReturnTo)
+    statements.push(
+      db
+        .prepare(
+          "UPDATE oauth_transactions SET connector_return_to = ? WHERE state_hash = ?",
+        )
+        .bind(transaction.connectorReturnTo, transaction.stateHash),
     );
   try {
     await db.batch(statements);
