@@ -14,7 +14,7 @@
  * here rather than in either host, so the two deployments cannot drift.
  */
 import type { Env, Principal, SecretPolicy } from "../types";
-import { authority } from "../state/authority-kernel";
+import { ApprovalRequired, authority } from "../state/authority-kernel";
 export { authority };
 import {
   authenticate,
@@ -2284,7 +2284,13 @@ export async function handleApplicationRequest(
   } catch (error) {
     const httpError =
       error instanceof HttpError ? error : new HttpError(500, "internal_error");
-    const response = json({ error: httpError.code }, httpError.status);
+    const response = json(
+      {
+        error: httpError.code,
+        ...(error instanceof ApprovalRequired && error.pending),
+      },
+      httpError.status,
+    );
     if (httpError.status === 401) {
       const url = new URL(input.request.url);
       const metadata =

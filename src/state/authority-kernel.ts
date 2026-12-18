@@ -22,6 +22,7 @@ import {
   CONNECTOR_GRANT_TTL,
   CONNECTOR_MAX_ROTATIONS,
   CONNECTOR_MIN_REFRESH_INTERVAL,
+  CONNECTOR_REVIEW_PATH,
   CONNECTOR_SCOPES,
   oauthClient,
   type ConnectorApproval,
@@ -90,7 +91,32 @@ type SecretSaveRecord = {
   executorId?: string;
   target?: string;
 };
+type ProxySession = Session & {
+  proxyGrantId?: string;
+  proxyClientId?: string;
+  policyRevisions?: Record<string, string>;
+  workloadRuleMatched?: boolean;
+};
+
+// A transaction result, never an authorization. Throwing inside the
+// transaction would roll back both the review and the proof replay guard.
+class PendingApproval {
+  constructor(readonly approvalId: string) {}
+}
+
+export class ApprovalRequired extends HttpError {
+  readonly pending;
+  constructor(id: string, audience: string) {
+    super(403, "approval_required");
+    this.pending = {
+      status: this.code,
+      approval_url: new URL(CONNECTOR_REVIEW_PATH + "?id=" + id, audience).href,
+    };
+  }
+}
+
 type ProxyCapabilityRecord = {
+  revision: string;
   requestDigest: string;
   sessionHash: string;
   agentId?: string;
@@ -304,6 +330,7 @@ const AUTHORITY_OPERATIONS = [
   "audit",
   "record_audit",
   "execute",
+  "prepare_local_execution",
   "create_proxy_capability",
   "revoke_proxy_capability",
   "execute_proxy_capability",
@@ -772,6 +799,13 @@ export class AuthorityKernel {
         if (!renewed) throw new HttpError(400, "invalid_grant");
       }
       this.background(this.scheduleCleanup());
+      if (result instanceof PendingApproval)
+        return {
+          ok: false,
+          status: 403,
+          code: "approval_required",
+          approvalId: result.approvalId,
+        };
       return { ok: true, value: result };
     } catch (error) {
       if (error instanceof HttpError)
@@ -789,22 +823,21 @@ export class AuthorityKernel {
       method: params.method,
     };
     const authorized = this.storage.transactionSync(
-      () => this.handle(c) as AuthorizedProxy | { approvalId: string },
+      () => this.handle(c) as AuthorizedProxy | PendingApproval,
     );
-    if ("approvalId" in authorized) return authorized;
+    if (authorized instanceof PendingApproval)
+      return { approvalId: authorized.approvalId };
     const result = await sendAuthorizedProxy(
       params,
       authorized,
       principal,
       this.env,
       (event) =>
-        this.background(
-          this.dispatch({
-            op: "record_audit",
-            id: random(12),
-            event,
-          }).catch(() => undefined),
-        ),
+        this.storage.transactionSync(() => {
+          // An account deleted during the request must stay empty.
+          if (!this.get("account:tombstone"))
+            this.handle({ op: "record_audit", id: random(12), event });
+        }),
       // The transport calls this immediately before sending, in the same turn
       // as the transaction. Policy and revocation commands use this authority.
       () => this.storage.transactionSync(() => this.handle(c, true)),
@@ -1533,7 +1566,16 @@ export class AuthorityKernel {
         session.scopes = grant.scopes;
         session.aliases = grant.aliases;
         session.policyBindings = grant.policyBindings;
-        this.put("session:" + String(c.tokenHash), session, session.exp);
+        this.put(
+          "session:" + String(c.tokenHash),
+          {
+            ...session,
+            proxyClientId: grant.clientId,
+            policyRevisions: this.policyRevisions(session.aliases || []),
+            workloadRuleMatched: false,
+          } satisfies ProxySession,
+          session.exp,
+        );
         this.remove(key);
         if (grant.userCode) this.remove("device-code:" + grant.userCode);
         return session;
@@ -1623,7 +1665,7 @@ export class AuthorityKernel {
         if (p.bootstrap) throw new HttpError(401, "customer_session_required");
         const reviewKey = "connector-review:" + String(c.id);
         const approval = this.get<ConnectorApproval>(reviewKey);
-        const grant = approval && this.connectorGrant(approval.grantId);
+        const grant = approval && this.reviewGrant(approval.grantId);
         const policy =
           approval &&
           (this.get<SecretPolicy[]>("policies") || []).find(
@@ -1634,7 +1676,7 @@ export class AuthorityKernel {
           !grant ||
           grant.tenant !== owner.tenant ||
           !policy ||
-          !this.connectorPolicyMatches(grant, policy) ||
+          !this.grantPolicyMatches(grant, policy) ||
           approval.revision !== this.policyRevision(approval.alias)
         )
           throw new HttpError(404, "approval_not_found");
@@ -1659,18 +1701,19 @@ export class AuthorityKernel {
             );
           }
           return {
-            approval,
+            approval: { ...approval, pathPatterns: policy.pathPatterns || [] },
             consentId: approval.status === "pending" ? consentId : null,
             clientName:
-              grant.externalClient?.name ||
+              ("externalClient" in grant && grant.externalClient?.name) ||
               oauthClient(this.env, grant.clientId)?.name ||
               grant.clientId,
-            ...(grant.externalClient && {
-              unverifiedClient: {
-                id: grant.clientId,
-                callbackOrigin: new URL(grant.redirectUri).origin,
-              },
-            }),
+            ...("externalClient" in grant &&
+              grant.externalClient && {
+                unverifiedClient: {
+                  id: grant.clientId,
+                  callbackOrigin: new URL(grant.redirectUri).origin,
+                },
+              }),
             policy,
           };
         }
@@ -1727,7 +1770,17 @@ export class AuthorityKernel {
         if (this.get(key)) throw new HttpError(401, "assertion_replayed");
         this.put(key, true, Number(c.assertionExp));
         session.epoch = this.epoch();
-        this.put("session:" + String(c.tokenHash), session, session.exp);
+        // Only the verified OIDC rule exchange enters this operation.
+        // Neither agentId nor the request principal confers an exemption.
+        this.put(
+          "session:" + String(c.tokenHash),
+          {
+            ...session,
+            policyRevisions: this.policyRevisions(session.aliases || []),
+            workloadRuleMatched: true,
+          } satisfies ProxySession,
+          session.exp,
+        );
         return session;
       }
       case "policies": {
@@ -1747,7 +1800,7 @@ export class AuthorityKernel {
           return policies.filter(
             (policy) =>
               session.aliases?.includes(policy.alias) &&
-              this.connectorPolicyMatches(grant, policy),
+              this.grantPolicyMatches(grant, policy),
           );
         }
         return session.aliases === undefined
@@ -3164,10 +3217,18 @@ export class AuthorityKernel {
       case "record_audit":
         this.recordAudit(String(c.id), c.event);
         return true;
+      case "prepare_local_execution":
       case "execute": {
-        if (p.connectorGrantId && this.get("account:deleting"))
+        const preparing = c.op === "prepare_local_execution";
+        if (this.get("account:deleting"))
           throw new HttpError(410, "account_deleted");
         const session = this.session(p);
+        if (
+          preparing &&
+          (session.purpose !== "agent" ||
+            !session.scopes.includes("secrets:read"))
+        )
+          throw new HttpError(403, "insufficient_scope");
         if (
           !session.scopes.includes("secrets:proxy") &&
           !session.scopes.includes("admin")
@@ -3228,30 +3289,19 @@ export class AuthorityKernel {
         }
         const key = "usage:" + new Date().toISOString().slice(0, 7);
         const used = this.get<number>(key) || 0;
-        if (!dispatchingConnector && used >= this.limit())
+        if (!preparing && !dispatchingConnector && used >= this.limit())
           throw new HttpError(429, "quota_exceeded");
-        if (session.connectorGrantId) {
-          const grant = this.connectorGrant(session.connectorGrantId);
-          if (!grant) throw new HttpError(401, "invalid_token");
-          if (!this.connectorPolicyMatches(grant, policy))
-            throw new HttpError(403, "grant_policy_changed");
-          const approval = this.getOrCreateConnectorApproval(
-            session.connectorGrantId,
-            grant,
-            policy.alias,
-            new URL(String(c.url)).origin,
-            String(c.method),
-            !dispatchingConnector,
-          );
-          if (approval.status === "denied")
-            throw new HttpError(403, "approval_denied");
-          if (approval.status !== "approved") {
-            if (dispatchingConnector)
-              throw new HttpError(403, "approval_required");
-            return { approvalId: approval.id };
-          }
-          if (dispatchingConnector) return true;
-        }
+        const pending = this.proxyApproval(
+          p.hash,
+          session,
+          policy,
+          String(c.url),
+          String(c.method),
+          dispatchingConnector ? "recheck" : preparing ? "prepare" : "request",
+        );
+        if (pending) return pending;
+        if (preparing || dispatchingConnector) return true;
+        this.proxyIntent(policy.alias, String(c.url), String(c.method));
         this.put(key, used + 1, now() + 70 * 86400);
         return {
           policy,
@@ -3260,6 +3310,8 @@ export class AuthorityKernel {
         };
       }
       case "create_proxy_capability": {
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const session = this.session(p);
         if (
           session.purpose !== "agent" ||
@@ -3307,11 +3359,21 @@ export class AuthorityKernel {
         if (activeCapabilities >= 100)
           throw new HttpError(429, "proxy_capability_limit");
         this.replay(c.proof as Proof);
+        const pending = this.proxyApproval(
+          p.hash,
+          session,
+          policy,
+          url,
+          method,
+          "request",
+        );
+        if (pending) return pending;
         const expiresAt = now() + 60;
         this.put(
           "proxy-capability:" + String(c.capabilityHash),
           {
             requestDigest: String(c.requestDigest),
+            revision: this.policyRevision(alias),
             sessionHash: p.hash,
             agentId: session.agentId,
             jkt: session.jkt,
@@ -3353,6 +3415,8 @@ export class AuthorityKernel {
         return { revoked: true };
       }
       case "execute_proxy_capability": {
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const capabilityHash = String(c.capabilityHash);
         const key = "proxy-capability:" + capabilityHash;
         const capability = this.get<ProxyCapabilityRecord>(key);
@@ -3375,6 +3439,7 @@ export class AuthorityKernel {
         );
         if (
           !policy ||
+          this.policyRevision(capability.alias) !== capability.revision ||
           JSON.stringify(policy) !== capability.policyBinding ||
           policy.connectionId !== capability.connectionId ||
           policy.connectionRevision !== capability.connectionRevision
@@ -3394,9 +3459,18 @@ export class AuthorityKernel {
           throw new HttpError(503, "vault_connection_unavailable");
         if (connection && connection.revision !== policy.connectionRevision)
           throw new HttpError(503, "vault_connection_changed");
+        this.proxyApproval(
+          capability.sessionHash,
+          session,
+          policy,
+          capability.url,
+          capability.method,
+          "recheck",
+        );
         const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
         const used = this.get<number>(usageKey) || 0;
         if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
+        this.proxyIntent(policy.alias, capability.url, capability.method);
         this.put(usageKey, used + 1, now() + 70 * 86400);
         // Consume before upstream dispatch. A network error must not make the same capability
         // eligible for a second, ambiguous write attempt.
@@ -3585,7 +3659,7 @@ export class AuthorityKernel {
       connectorGrantId: grantId,
       scopes,
       aliases: (this.get<SecretPolicy[]>("policies") || [])
-        .filter((policy) => this.connectorPolicyMatches(grant, policy))
+        .filter((policy) => this.grantPolicyMatches(grant, policy))
         .map((policy) => policy.alias),
       policyBindings: grant.policyBindings,
       epoch: grant.epoch,
@@ -3600,15 +3674,106 @@ export class AuthorityKernel {
     );
     return session;
   }
-  private getOrCreateConnectorApproval(
+  private proxyIntent(alias: string, url: string, method: string) {
+    try {
+      this.recordAudit(random(12), {
+        at: new Date().toISOString(),
+        event: "proxy_intent",
+        alias,
+        host: new URL(url).host,
+        method,
+      });
+    } catch {
+      throw new HttpError(503, "audit_unavailable");
+    }
+  }
+  private reviewGrant(id: string) {
+    if (!id.startsWith("dpop:")) return this.connectorGrant(id);
+    const hash = this.get<string>("proxy-grant:" + id);
+    if (!hash) return null;
+    const session = this.get<ProxySession>("session:" + hash);
+    if (
+      !session ||
+      session.proxyGrantId !== id ||
+      session.purpose !== "agent" ||
+      !session.scopes.includes("secrets:proxy") ||
+      !this.validSessionChain(hash, session)
+    )
+      return null;
+    return {
+      tenant: session.tenant,
+      exp: session.exp,
+      clientId: session.proxyClientId || "DPoP agent",
+      aliases: session.aliases || [],
+      policyBindings: session.policyBindings || {},
+      policyRevisions: session.policyRevisions || {},
+    };
+  }
+  private proxyApproval(
+    hash: string,
+    session: ProxySession,
+    policy: SecretPolicy,
+    url: string,
+    method: string,
+    action: "request" | "prepare" | "recheck",
+  ) {
+    if (session.purpose !== "agent") return;
+    const create = action !== "recheck";
+    const alias = policy.alias;
+    const revision = this.policyRevision(alias);
+    let grantId = session.connectorGrantId;
+    let exp = session.exp;
+    if (grantId) {
+      const grant = this.connectorGrant(grantId);
+      if (!grant) throw new HttpError(401, "invalid_token");
+      if (!this.grantPolicyMatches(grant, policy))
+        throw new HttpError(403, "grant_policy_changed");
+      exp = grant.exp;
+    } else {
+      if (
+        !session.aliases?.includes(alias) ||
+        session.policyBindings?.[alias] !== JSON.stringify(policy) ||
+        (session.policyRevisions && session.policyRevisions[alias] !== revision)
+      )
+        throw new HttpError(403, "grant_policy_changed");
+      if (action !== "prepare" && session.workloadRuleMatched === true) return;
+      grantId = session.proxyGrantId;
+      if (!grantId) {
+        if (!create) throw new HttpError(403, "approval_required");
+        // DPoP grants redeem once. Give each session its own review identity,
+        // even for the same proof key, without publishing the session digest.
+        grantId = "dpop:" + random(32);
+        session.proxyGrantId = grantId;
+        session.policyRevisions ??= this.policyRevisions(session.aliases);
+        this.put("session:" + hash, session, exp);
+        this.put("proxy-grant:" + grantId, hash, exp);
+      }
+    }
+    const approval = this.getOrCreateApproval(
+      grantId,
+      exp,
+      revision,
+      alias,
+      new URL(url).origin,
+      method,
+      create,
+    );
+    if (approval.status === "denied")
+      throw new HttpError(403, "approval_denied");
+    if (approval.status !== "approved") {
+      if (!create) throw new HttpError(403, "approval_required");
+      return new PendingApproval(approval.id);
+    }
+  }
+  private getOrCreateApproval(
     grantId: string,
-    grant: ConnectorGrant,
+    exp: number,
+    revision: string,
     alias: string,
     origin: string,
     method: string,
     create: boolean,
   ): ConnectorApproval {
-    const revision = grant.policyRevisions[alias];
     const key = "connector-approval:" + grantId + ":" + alias + ":" + revision;
     const existing = this.get<string>(key);
     if (existing) {
@@ -3617,6 +3782,7 @@ export class AuthorityKernel {
       );
       if (
         !approval ||
+        approval.id !== existing ||
         approval.grantId !== grantId ||
         approval.alias !== alias ||
         approval.revision !== revision
@@ -3634,12 +3800,15 @@ export class AuthorityKernel {
       method,
       status: "pending",
     };
-    this.put("connector-review:" + approval.id, approval, grant.exp);
-    this.put(key, approval.id, grant.exp);
+    this.put("connector-review:" + approval.id, approval, exp);
+    this.put(key, approval.id, exp);
     return approval;
   }
-  private connectorPolicyMatches(
-    grant: ConnectorGrant,
+  private grantPolicyMatches(
+    grant: Pick<
+      ConnectorGrant,
+      "aliases" | "policyBindings" | "policyRevisions"
+    >,
     policy: SecretPolicy,
   ): boolean {
     return (
@@ -3659,7 +3828,7 @@ export class AuthorityKernel {
     this.put("audit:" + Date.now() + ":" + id, event, now() + 604800);
   }
   private savePolicies(policies: SecretPolicy[]) {
-    // Connector generations are separate so preexisting DPoP policy bindings stay valid.
+    // A revert to identical policy JSON must still invalidate old approvals.
     const previous = new Map(
       (this.get<SecretPolicy[]>("policies") || []).map((policy) => [
         policy.alias,
@@ -3975,7 +4144,22 @@ export async function authority<T>(
     const response = (await env.SECURITY.getByName(tenant).dispatch({
       ...command,
       tenant,
-    })) as { ok: boolean; value?: T; status?: number; code?: string };
+    })) as {
+      ok: boolean;
+      value?: T;
+      status?: number;
+      code?: string;
+      approvalId?: string;
+    };
+    if (
+      !response.ok &&
+      response.code === "approval_required" &&
+      response.approvalId
+    )
+      throw new ApprovalRequired(
+        response.approvalId,
+        (command.principal as Principal).audience,
+      );
     if (!response.ok)
       throw new HttpError(
         response.status || 503,

@@ -3373,3 +3373,392 @@ test("Node server lock: synchronized startups with stale lock and recovery direc
   assert.equal(acquiredPid, acquired[0]?.[0]);
   assert.doesNotThrow(() => process.kill(acquiredPid, 0));
 });
+
+type ApprovalFixture = Awaited<ReturnType<typeof hostedConnectorFixture>>;
+
+async function approvalFixture(t: TestContext) {
+  const f = await hostedConnectorFixture(t);
+  const pair = await generateKeyPair("ES256");
+  const policy = { ...f.policy, pathPatterns: ["/allowed", "!/blocked"] };
+  await f.policyCommand({ op: "save_policy", policy });
+  const params = { secret_alias: policy.alias, url: "https://8.8.8.8/allowed" };
+  const issuePath = "/api/agent/proxy-capabilities";
+  const count = (prefix: string) =>
+    f.db
+      .prepare("SELECT count(*) AS n FROM records WHERE key LIKE ?")
+      .get(prefix + ":%")!.n;
+  let sends = 0;
+  const canary = String(f.env.SECRET_TEST_ALIAS);
+  function clean(value: unknown) {
+    assert.ok(!JSON.stringify(value).includes(canary), "credential leaked");
+  }
+  t.mock.getter(navigator, "userAgent", () => "Cloudflare-Workers");
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sends++;
+    const intents = f.db
+      .prepare(
+        "SELECT value FROM records WHERE key LIKE 'audit:%' AND json_extract(value, '$.event') = 'proxy_intent'",
+      )
+      .all();
+    assert.equal(intents.length, sends);
+    assert.ok(new Headers(init.headers).get("X-Test-Credential") === canary);
+    return new Response("ok");
+  });
+  const login = async () => {
+    const code = await f.codeParams({
+      clientId: "agentsecret-cli",
+      aliases: "TEST_ALIAS,UNSELECTED",
+      scope: "secrets:read secrets:proxy",
+    });
+    const response = await f.token(code, {
+      DPoP: await signProof(pair, "POST", f.origin + "/oauth/token"),
+    });
+    assert.equal(response.status, 200);
+    const { access_token: token } = await response.json();
+    const post = async (path: string, input: unknown = params) => {
+      const body = JSON.stringify(input);
+      const proof = await signProof(
+        pair,
+        "POST",
+        f.origin + path,
+        token,
+        await hash(body),
+      );
+      const send = () =>
+        f.request(path, {
+          method: "POST",
+          headers: { Authorization: "DPoP " + token, DPoP: proof },
+          body,
+        });
+      const result = await send();
+      const data = await result.json();
+      clean(data);
+      return { status: result.status, data, send };
+    };
+    const tool = async (name = "prepare_local_execution", args = {}) => {
+      const { data, status } = await post("/mcp", {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: { ...params, ...args } },
+      });
+      if (status !== 200) return data.error;
+      const text = data.result.content[0].text;
+      return data.result.isError ? text : JSON.parse(text);
+    };
+    return {
+      digest: await hash(token),
+      direct: () => post("/proxy"),
+      issue: () => post(issuePath),
+      logout: () => post("/api/agent/logout"),
+      tool,
+    };
+  };
+  const redeem = async (capability: string) => {
+    const response = await f.request("/proxy/capability", {
+      method: "POST",
+      headers: { Authorization: "AgentSecret " + capability },
+      body: JSON.stringify(params),
+    });
+    const data = await response.json();
+    clean(data);
+    return { status: response.status, data };
+  };
+  return { ...f, policy, login, redeem, count, clean, sends: () => sends };
+}
+
+async function decideProxy(
+  f: ApprovalFixture,
+  url: string,
+  decision = "approved",
+) {
+  const review = await f.request(url, { headers: { Cookie: f.cookie } });
+  assert.equal(review.status, 200);
+  const markup = await review.text();
+  assert.ok(!markup.includes(String(f.env.SECRET_TEST_ALIAS)));
+  assert.ok(markup.includes("Path rules (! excludes): /allowed"));
+  if (markup.includes("TEST_ALIAS")) assert.ok(markup.includes("!/blocked"));
+  const consent = /name="consent_id" value="([^"]+)"/.exec(markup)?.[1];
+  assert.ok(consent);
+  const response = await f.request(url, {
+    method: "POST",
+    headers: { Cookie: f.cookie, Origin: f.origin },
+    body: new URLSearchParams({ consent_id: consent, decision }),
+  });
+  assert.equal(response.status, 200);
+}
+
+test("DPoP first use shares one review across CLI, direct proxy and MCP local preparation", async (t) => {
+  const f = await approvalFixture(t);
+  const agent = await f.login();
+  const [issue, direct, local, proxy] = await Promise.all([
+    agent.issue(),
+    agent.direct(),
+    agent.tool(),
+    agent.tool("proxy_http_request"),
+  ]);
+  assert.equal(issue.status, 403);
+  assert.equal(direct.status, 403);
+  assert.equal(issue.data.error, "approval_required");
+  assert.equal(Object.hasOwn(issue.data, "capability"), false);
+  assert.deepEqual(direct.data, issue.data);
+  const url = issue.data.approval_url;
+  assert.equal(new URL(url).origin, f.origin);
+  assert.deepEqual(local, { status: "approval_required", approval_url: url });
+  assert.deepEqual(proxy, local);
+  assert.equal(f.count("connector-review"), 1);
+  assert.equal(f.count("proxy-capability"), 0);
+  assert.equal(f.count("usage"), 0);
+  assert.equal(f.sends(), 0);
+  await connectorError(await issue.send(), 401, "replayed_proof");
+  await connectorError(await direct.send(), 401, "replayed_proof");
+  await connectorError(
+    await f.request(url, { headers: { Cookie: f.otherCookie } }),
+    404,
+    "approval_not_found",
+  );
+  const id = new URL(url).searchParams.get("id");
+  const ownerHash = await hash(f.cookie.split("=")[1]);
+  const review = (await f.dispatch({
+    op: "review_connector_approval",
+    principal: { hash: ownerHash },
+    id,
+  })) as { value: { approval: { pathPatterns: string[] } } };
+  assert.deepEqual(review.value.approval.pathPatterns, f.policy.pathPatterns);
+  f.clean(review.value.approval);
+  await decideProxy(f, url);
+  const prepared = await agent.tool();
+  assert.deepEqual(prepared.argv, [
+    "request",
+    "--alias",
+    "TEST_ALIAS",
+    "--url",
+    "https://8.8.8.8/allowed",
+  ]);
+  assert.equal(Object.hasOwn(prepared, "env"), false);
+  assert.equal(
+    await agent.tool(undefined, { mode: "env" }),
+    "invalid_tool_arguments",
+  );
+  assert.equal(
+    await agent.tool(undefined, { url: "https://8.8.8.8/blocked" }),
+    "policy_denied",
+  );
+  const other = await agent.tool(undefined, { secret_alias: "UNSELECTED" });
+  assert.equal(other.status, "approval_required");
+  assert.notEqual(other.approval_url, url);
+  await decideProxy(f, other.approval_url, "denied");
+  assert.equal(
+    await agent.tool(undefined, { secret_alias: "UNSELECTED" }),
+    "approval_denied",
+  );
+  assert.equal(f.sends(), 0);
+  assert.equal((await agent.direct()).data.status, 200);
+  const { capability } = (await agent.issue()).data;
+  assert.ok(capability);
+  assert.equal((await f.redeem(capability)).data.status, 200);
+  assert.equal((await f.redeem(capability)).status, 401);
+  assert.equal(f.sends(), 2);
+  f.clean(
+    f.db.prepare("SELECT value FROM records WHERE key LIKE 'audit:%'").all(),
+  );
+});
+
+test("DPoP first use blocks stale grants and capabilities and deduplicates reconsent", async (t) => {
+  for (const change of [
+    "expiry",
+    "revocation",
+    "revision",
+    "approval withdrawn",
+  ]) {
+    await t.test(change, async (t) => {
+      const f = await approvalFixture(t);
+      const agent = await f.login();
+      const pending = await agent.tool();
+      await decideProxy(f, pending.approval_url);
+      const { capability } = (await agent.issue()).data;
+      assert.ok(capability);
+      if (change === "expiry") {
+        f.db
+          .prepare("UPDATE records SET expires = 0 WHERE key = ?")
+          .run("session:" + agent.digest);
+      } else if (change === "revocation") {
+        assert.equal((await agent.logout()).status, 200);
+      } else if (change === "revision") {
+        await f.policyCommand({
+          op: "save_policy",
+          policy: { ...f.policy, pathPatterns: ["/allowed"] },
+        });
+        await f.policyCommand({ op: "save_policy", policy: f.policy });
+      } else {
+        f.db.exec(
+          "UPDATE records SET value = json_set(value, '$.status', 'pending') WHERE key LIKE 'connector-review:%'",
+        );
+      }
+      const error =
+        change === "revision"
+          ? "grant_policy_changed"
+          : change === "approval withdrawn"
+            ? "approval_required"
+            : "invalid_token";
+      assert.equal((await f.redeem(capability)).data.error, error);
+      assert.equal((await agent.direct()).data.error, error);
+      assert.equal((await agent.issue()).data.error, error);
+      const local = await agent.tool();
+      assert.equal(local.status || local, error);
+      assert.equal(f.sends(), 0);
+      assert.equal(f.count("usage"), 0);
+      if (change !== "approval withdrawn") {
+        await connectorError(
+          await f.request(pending.approval_url, {
+            headers: { Cookie: f.cookie },
+          }),
+          404,
+          "approval_not_found",
+        );
+      }
+      if (change === "revision") {
+        const next = await f.login();
+        const [direct, issue, prepare] = await Promise.all([
+          next.direct(),
+          next.issue(),
+          next.tool(),
+        ]);
+        assert.equal(prepare.status, "approval_required");
+        assert.notEqual(prepare.approval_url, pending.approval_url);
+        assert.equal(issue.data.approval_url, prepare.approval_url);
+        assert.equal(direct.data.approval_url, prepare.approval_url);
+        assert.equal(f.count("connector-review"), 2);
+        assert.equal(f.sends(), 0);
+        await decideProxy(f, prepare.approval_url);
+        assert.equal((await next.direct()).data.status, 200);
+        assert.equal(f.sends(), 1);
+      }
+    });
+  }
+});
+
+test("proxy audit intent failure prevents connector, DPoP and CLI dispatch", async (t) => {
+  const f = await approvalFixture(t);
+  const agent = await f.login();
+  await decideProxy(f, (await agent.issue()).data.approval_url);
+  const { capability } = (await agent.issue()).data;
+  assert.ok(capability);
+  const connector = await f.exchange(await f.codeParams());
+  await decideProxy(f, (await f.proxy(connector.access_token)).approval_url);
+  f.db.exec(`CREATE TRIGGER reject_intent BEFORE INSERT ON records
+    WHEN NEW.key LIKE 'audit:%'
+    BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
+  assert.equal(await f.proxy(connector.access_token), "audit_unavailable");
+  assert.equal((await agent.direct()).data.error, "audit_unavailable");
+  assert.equal((await f.redeem(capability)).data.error, "audit_unavailable");
+  assert.equal(f.count("usage"), 0);
+  assert.equal(f.sends(), 0);
+});
+
+test("workload approval exemption comes only from the stored rule match", async (t) => {
+  const f = await approvalFixture(t);
+  const agent = await f.login();
+  // Model the internal exchange after OIDC verification with the same proof
+  // key. A workload identifier or flag supplied by a caller is insufficient.
+  const session = (
+    (await f.dispatch({
+      op: "get_session",
+      hash: agent.digest,
+    })) as { value: { jkt: string; exp: number } }
+  ).value;
+  const proof = {
+    jkt: session.jkt,
+    jti: "workload-test",
+    expiresAt: session.exp,
+    requestHash: "digest",
+  };
+  f.db
+    .prepare(
+      "UPDATE records SET value = json_set(value, '$.agentId', 'workload') WHERE key = ?",
+    )
+    .run("session:" + agent.digest);
+  const denied = (await f.dispatch({
+    op: "execute",
+    principal: {
+      hash: agent.digest,
+      tenant: "default",
+      workloadRuleMatched: true,
+    },
+    proof,
+    requestHash: "digest",
+    alias: f.policy.alias,
+    url: "https://8.8.8.8/allowed",
+    method: "GET",
+  })) as { ok: boolean; code: string };
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, "approval_required");
+  assert.equal(f.sends(), 0);
+  const workload = await f.login();
+  const exchange = (await f.dispatch({
+    op: "federate",
+    session: {
+      tenant: "default",
+      purpose: "agent",
+      audience: f.origin,
+      jkt: session.jkt,
+      agentId: "workload",
+      aliases: [f.policy.alias],
+      scopes: ["secrets:proxy", "secrets:read"],
+      exp: session.exp,
+    },
+    tokenHash: workload.digest,
+    proof: { ...proof, jti: "federation" },
+    assertionHash: "verified-assertion",
+    assertionExp: session.exp,
+  })) as { ok: boolean };
+  assert.equal(exchange.ok, true);
+  assert.equal((await workload.direct()).data.status, 200);
+  const { capability } = (await workload.issue()).data;
+  assert.ok(capability);
+  assert.equal((await f.redeem(capability)).data.status, 200);
+  assert.equal(f.sends(), 2);
+  assert.equal(f.count("connector-review"), 1);
+  const local = await workload.tool();
+  assert.equal(local.status, "approval_required");
+  assert.equal(Object.hasOwn(local, "argv"), false);
+  f.clean(
+    f.db.prepare("SELECT value FROM records WHERE key LIKE 'audit:%'").all(),
+  );
+});
+
+test("connector reports a failed outcome audit after persisting the dispatch intent", async (t) => {
+  const f = await approvalFixture(t);
+  const connector = await f.exchange(await f.codeParams());
+  await decideProxy(f, (await f.proxy(connector.access_token)).approval_url);
+  f.db.exec(`CREATE TRIGGER reject_outcome BEFORE INSERT ON records
+    WHEN NEW.key LIKE 'audit:%' AND json_extract(NEW.value, '$.status') IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
+  assert.equal(
+    await f.proxy(connector.access_token),
+    "security_authority_unavailable",
+  );
+  assert.equal(f.sends(), 1);
+  f.clean(
+    f.db.prepare("SELECT value FROM records WHERE key LIKE 'audit:%'").all(),
+  );
+});
+
+test("DPoP first use requires a live approval even while session and capability remain valid", async (t) => {
+  const f = await approvalFixture(t);
+  const agent = await f.login();
+  const first = (await agent.direct()).data;
+  await decideProxy(f, first.approval_url);
+  const { capability } = (await agent.issue()).data;
+  assert.ok(capability);
+  f.db.exec(`UPDATE records SET expires = 0
+    WHERE key LIKE 'connector-review:%' OR key LIKE 'connector-approval:%'`);
+  assert.equal((await f.redeem(capability)).status, 403);
+  const next = await agent.tool();
+  assert.equal(next.status, "approval_required");
+  assert.notEqual(next.approval_url, first.approval_url);
+  assert.equal((await agent.issue()).data.approval_url, next.approval_url);
+  assert.equal((await agent.direct()).data.approval_url, next.approval_url);
+  assert.equal(f.count("usage"), 0);
+  assert.equal(f.sends(), 0);
+});
