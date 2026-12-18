@@ -2697,7 +2697,7 @@ test("first-use connector approval gates upstream and quota, is tenant-bound, an
 
   const first = await f.proxy(issued.access_token);
   assert.equal(first.status, 200);
-  assert.equal(first.data, "ok");
+  assert.equal(first.data, null); // No response fields granted.
   advance();
   const rotated = await f.exchange(f.refreshParams(issued.refresh_token));
   assert.equal((await f.proxy(rotated.access_token)).status, 200);
@@ -2713,6 +2713,11 @@ test("first-use connector approval gates upstream and quota, is tenant-bound, an
       .map(({ decision }: { decision: string }) => decision)
       .sort(),
     ["approved", "denied"],
+  );
+  assert.equal(
+    logs.filter(({ event }: { event: string }) => event === "proxy_intent")
+      .length,
+    upstream,
   );
   assert.ok(!JSON.stringify(logs).includes("private=omitted"));
 });
