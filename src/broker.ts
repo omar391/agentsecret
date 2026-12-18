@@ -11,20 +11,9 @@ import { authority } from "./state/authority-kernel";
 import type { Envelope } from "./vaults/encryption";
 import type { VaultConnection } from "./types";
 import { resolveSecret } from "./vaults/manager";
-import {
-  hash,
-  HttpError,
-  readBytes,
-  readText,
-  random,
-} from "./security/primitives";
-import { inspectGitHttpResponse } from "./security/git-http";
-import { Buffer } from "node:buffer";
-import {
-  sanitizeResponseHeaders,
-  scrubSecretsFromPayload,
-} from "./security/sanitizer";
-import { isSsrfTarget } from "./security/policy";
+import { hash, HttpError, readText, random } from "./security/primitives";
+import { allowResponseFields } from "./security/sanitizer";
+import { isSsrfTarget, validateRequestPolicy } from "./security/policy";
 import { pinnedFetch } from "./security/pinned-fetch";
 import { CONNECTOR_REVIEW_PATH } from "./security/connector";
 
@@ -33,8 +22,16 @@ const UNSUPPORTED_TRANSPORT_HEADERS =
 const HTTP_FIELD_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/;
 const BROKER_CONTROLLED_ENCODING_HEADERS =
   /^(accept-encoding|content-encoding)$/i;
+type BodyTemplate = {
+  body: unknown;
+  slots: Record<string, "string" | "number" | "boolean">;
+};
+export type BrokerPolicy = SecretPolicy & {
+  body_templates?: Record<string, BodyTemplate>;
+  response_fields?: string[] | "status_only";
+};
 export type AuthorizedProxy = {
-  policy: SecretPolicy;
+  policy: BrokerPolicy;
   vault: Envelope | null;
   connection?: (VaultConnection & { envelope: Envelope }) | null;
 };
@@ -52,8 +49,111 @@ function isSupportedHeaderValue(value: string): boolean {
   return true;
 }
 
-export function validatePolicy(input: unknown): SecretPolicy {
-  const p = input as SecretPolicy;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SLOT = /^\{\{slot:([A-Za-z][A-Za-z0-9_-]{0,63})\}\}$/;
+
+// Substitutions are whole JSON values. Agent input is never parsed as template
+// syntax, used as an object key, or interpolated into a JSON string.
+function renderTemplate(
+  template: BodyTemplate,
+  values?: Record<string, unknown>,
+) {
+  const invalid = (): never => {
+    throw new HttpError(400, "invalid_body_template");
+  };
+  if (
+    !isRecord(template) ||
+    Object.keys(template).some((k) => k !== "body" && k !== "slots") ||
+    !isRecord(template.body) ||
+    !isRecord(template.slots)
+  )
+    return invalid();
+  const slots = Object.entries(template.slots);
+  if (
+    slots.length > 32 ||
+    slots.some(
+      ([name, type]) =>
+        !NAME.test(name) || !["string", "number", "boolean"].includes(type),
+    )
+  )
+    return invalid();
+  if (
+    values &&
+    (Object.keys(values).length !== slots.length ||
+      slots.some(
+        ([name, type]) =>
+          !Object.hasOwn(values, name) ||
+          typeof values[name] !== type ||
+          (type === "number" && !Number.isFinite(values[name])),
+      ))
+  )
+    throw new HttpError(400, "invalid_template_slots");
+
+  let markers = 0;
+  const used = new Set<string>();
+  const body = JSON.stringify(template.body, (key, value) => {
+    if (key.includes("{{")) return invalid();
+    if (value === SECRET_BODY_PLACEHOLDER) markers++;
+    else if (typeof value === "string" && value.includes("{{")) {
+      const name = SLOT.exec(value)?.[1];
+      if (!name || !Object.hasOwn(template.slots, name)) return invalid();
+      used.add(name);
+      return values ? values[name] : value;
+    }
+    return value;
+  });
+  if (markers !== 1 || used.size !== slots.length) return invalid();
+  return body;
+}
+
+// Also check stored policies on use, including policies predating these rules.
+function validateBrokerRules(policy: BrokerPolicy) {
+  const { body_templates, response_fields, injectionType } = policy;
+  if (
+    (injectionType === "body_placeholder" ||
+      policy.allowedMethods.some((method) => method !== "GET")) &&
+    (!Array.isArray(policy.pathPatterns) ||
+      !policy.pathPatterns.some((path) => path.startsWith("/")))
+  )
+    throw new HttpError(400, "path_policy_required");
+  if (injectionType === "body_placeholder") {
+    if (
+      !isRecord(body_templates) ||
+      !Object.keys(body_templates).length ||
+      Object.keys(body_templates).length > 20
+    )
+      throw new HttpError(400, "body_templates_required");
+    for (const [name, template] of Object.entries(body_templates)) {
+      if (!NAME.test(name)) throw new HttpError(400, "invalid_body_template");
+      renderTemplate(template);
+    }
+  } else if (body_templates !== undefined) {
+    throw new HttpError(400, "invalid_body_template");
+  }
+  if (
+    response_fields !== undefined &&
+    response_fields !== "status_only" &&
+    (!Array.isArray(response_fields) ||
+      !response_fields.length ||
+      response_fields.length > 64 ||
+      response_fields.some(
+        (field) =>
+          typeof field !== "string" ||
+          !NAME.test(field) ||
+          /token|password|secret|credential|session|api[_-]?key|private[_-]?key|authorization|cookie/i.test(
+            field,
+          ),
+      ))
+  )
+    throw new HttpError(400, "invalid_response_fields");
+}
+
+export function validatePolicy(input: unknown): BrokerPolicy {
+  const p = input as BrokerPolicy;
   if (
     !p ||
     !/^[A-Z][A-Z0-9_]{0,63}$/.test(p.alias) ||
@@ -207,6 +307,7 @@ export function validatePolicy(input: unknown): SecretPolicy {
       !p.secretId)
   )
     throw new HttpError(400, "invalid_secret_write_policy");
+  validateBrokerRules(p);
   return {
     alias: p.alias,
     description: p.description,
@@ -221,6 +322,8 @@ export function validatePolicy(input: unknown): SecretPolicy {
     connectionId: p.connectionId,
     findSelector: p.findSelector,
     secretWrite: p.secretWrite,
+    body_templates: p.body_templates,
+    response_fields: p.response_fields,
   };
 }
 export function normalize(input: unknown): ProxyRequestParams {
@@ -290,6 +393,7 @@ export function normalize(input: unknown): ProxyRequestParams {
     (["GET", "HEAD"].includes(method) && p.body !== undefined)
   )
     throw new HttpError(400, "invalid_method");
+  rejectAgentPlaceholder(p.body);
   return {
     secret_alias: p.secret_alias.toUpperCase(),
     url: url.toString(),
@@ -305,7 +409,7 @@ export async function execute(
   proof: Proof | undefined,
   requestHash: string,
   env: Env,
-  ctx: BackgroundContext,
+  _ctx: BackgroundContext,
 ) {
   const params = normalize(input);
   if (principal.connectorGrantId) {
@@ -333,14 +437,14 @@ export async function execute(
     url: params.url,
     method: params.method,
   });
-  return executeAuthorized(params, authorized, principal, env, ctx);
+  return sendAuthorizedProxy(params, authorized, principal, env);
 }
 
 export async function executeCapability(
   input: unknown,
   capability: string,
   env: Env,
-  ctx: BackgroundContext,
+  _ctx: BackgroundContext,
 ) {
   const params = normalize(input);
   const match = /^aspc1\.([A-Za-z0-9_-]{1,80})\.[A-Za-z0-9_-]{32,128}$/.exec(
@@ -354,25 +458,63 @@ export async function executeCapability(
     capabilityHash: await hash(capability),
     requestDigest: await hash(JSON.stringify(params)),
   });
-  return executeAuthorized(params, authorized, authorized.principal, env, ctx);
+  return sendAuthorizedProxy(params, authorized, authorized.principal, env);
 }
 
-function executeAuthorized(
-  params: ProxyRequestParams,
-  authorized: AuthorizedProxy,
-  principal: Principal,
-  env: Env,
-  ctx: BackgroundContext,
-) {
-  return sendAuthorizedProxy(params, authorized, principal, env, (event) =>
-    ctx.waitUntil(
-      authority(env, principal.tenant, {
-        op: "record_audit",
-        id: random(12),
-        event,
-      }).catch(() => undefined),
-    ),
-  );
+function persistIntent(env: Env, principal: Principal, event: unknown) {
+  return authority<boolean>(env, principal.tenant, {
+    op: "record_audit",
+    id: random(12),
+    event,
+  });
+}
+
+function rejectAgentPlaceholder(body: unknown) {
+  if (
+    body !== undefined &&
+    JSON.stringify(body).includes(SECRET_BODY_PLACEHOLDER)
+  )
+    throw new HttpError(400, "agent_placeholder_forbidden");
+}
+
+function prepareBody(params: ProxyRequestParams, policy: BrokerPolicy) {
+  const { body } = params;
+  rejectAgentPlaceholder(body);
+  if (policy.injectionType !== "body_placeholder")
+    return typeof body === "string" ? body : JSON.stringify(body);
+  if (
+    !isRecord(body) ||
+    typeof body.template !== "string" ||
+    !Object.hasOwn(policy.body_templates!, body.template) ||
+    !isRecord(body.slots) ||
+    Object.keys(body).some((key) => key !== "template" && key !== "slots")
+  )
+    throw new HttpError(400, "body_template_required");
+  return renderTemplate(policy.body_templates![body.template], body.slots);
+}
+
+function denyCredentialEndpoint(url: URL) {
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    throw new HttpError(403, "unsafe_target");
+  }
+  // Include RPC-style actions and OAuth grants as well as REST paths.
+  const routes = [path];
+  for (const [key, value] of url.searchParams) {
+    if (/^(action|operation|method)$/i.test(key)) routes.push(value);
+    if (/^grant_type$/i.test(key))
+      throw new HttpError(403, "credential_endpoint_forbidden");
+  }
+  if (
+    routes.some((route) =>
+      /token|exchange|session|credential|secret|apikey|accesskey|assumerole|login|signin|authorize|authrefresh/.test(
+        route.toLowerCase().replace(/[^a-z0-9]/g, ""),
+      ),
+    )
+  )
+    throw new HttpError(403, "credential_endpoint_forbidden");
 }
 
 export async function sendAuthorizedProxy(
@@ -380,7 +522,7 @@ export async function sendAuthorizedProxy(
   authorized: AuthorizedProxy,
   principal: Principal,
   env: Env,
-  audit: (event: unknown) => void,
+  _legacyAudit?: (event: unknown) => void,
   beforeSend?: () => void,
 ) {
   if (
@@ -388,15 +530,16 @@ export async function sendAuthorizedProxy(
     BROKER_CONTROLLED_ENCODING_HEADERS.test(authorized.policy.headerName || "")
   )
     throw new HttpError(409, "unsupported_credential_header");
-  const secret = await resolveSecret(
-    principal.tenant,
-    authorized.policy,
-    authorized.vault,
-    env,
-    authorized.connection || undefined,
-  );
-  if (!secret || secret.length > 8192 || /[\r\n]/.test(secret))
-    throw new HttpError(502, "invalid_credential_value");
+  const { policy } = authorized;
+  const method = params.method || "GET";
+  validateBrokerRules(policy);
+  if (!validateRequestPolicy(policy, params.url, method).isValid)
+    throw new HttpError(403, "policy_denied");
+  if (params.response_mode === "git")
+    throw new HttpError(403, "unsupported_response_mode");
+  const url = new URL(params.url);
+  denyCredentialEndpoint(url);
+  let outboundBody = prepareBody(params, policy);
   const headers = new Headers();
   for (const [key, value] of Object.entries(params.headers || {})) {
     if (
@@ -408,76 +551,90 @@ export async function sendAuthorizedProxy(
       throw new HttpError(400, "reserved_header");
     headers.set(key, value);
   }
-  const url = new URL(params.url);
-  // Cloudflare Workers otherwise requests gzip/brotli from the origin by
-  // default. Ask for identity so the response guard inspects the actual text.
   headers.set("Accept-Encoding", "identity");
-  const redactionTargets = [secret];
   if (
-    params.body !== undefined &&
-    typeof params.body !== "string" &&
-    !headers.has("Content-Type")
+    policy.injectionType === "body_placeholder" ||
+    (params.body !== undefined &&
+      typeof params.body !== "string" &&
+      !headers.has("Content-Type"))
   )
     headers.set("Content-Type", "application/json");
-  let outboundBody =
-    params.body === undefined
-      ? undefined
-      : typeof params.body === "string"
-        ? params.body
-        : JSON.stringify(params.body);
-  if (authorized.policy.injectionType === "body_placeholder") {
-    if (typeof outboundBody !== "string")
-      throw new HttpError(400, "secret_placeholder_required");
-    const occurrences = outboundBody.split(SECRET_BODY_PLACEHOLDER).length - 1;
-    if (occurrences !== 1)
-      throw new HttpError(400, "secret_placeholder_required");
-    outboundBody = substituteBodyPlaceholder(
-      outboundBody,
-      secret,
-      headers.get("Content-Type") || "",
-    );
+
+  const intent = {
+    event: "proxy_intent",
+    at: new Date().toISOString(),
+    alias: params.secret_alias,
+    method,
+    host: url.host,
+  };
+  try {
+    // The kernel's legacy connector callback schedules background work and
+    // cannot acknowledge persistence. Require the authority's own receipt on
+    // every path, before even contacting the vault.
+    if ((await persistIntent(env, principal, intent)) !== true)
+      throw new Error();
+  } catch {
+    throw new HttpError(503, "audit_unavailable");
   }
-  switch (authorized.policy.injectionType) {
-    case "bearer":
-      headers.set("Authorization", "Bearer " + secret);
-      break;
-    case "header":
-      headers.set(authorized.policy.headerName!, secret);
-      break;
-    case "basic": {
-      const payload = btoa(
-        String.fromCharCode(
-          ...new TextEncoder().encode(
-            (authorized.policy.username || "") + ":" + secret,
+  const secret = await resolveSecret(
+    principal.tenant,
+    authorized.policy,
+    authorized.vault,
+    env,
+    authorized.connection || undefined,
+  );
+  if (!secret || secret.length > 8192 || /[\r\n]/.test(secret))
+    throw new HttpError(502, "invalid_credential_value");
+  const redactionTargets = [secret];
+  try {
+    switch (authorized.policy.injectionType) {
+      case "bearer":
+        headers.set("Authorization", "Bearer " + secret);
+        break;
+      case "header":
+        headers.set(authorized.policy.headerName!, secret);
+        break;
+      case "basic": {
+        const payload = btoa(
+          String.fromCharCode(
+            ...new TextEncoder().encode(
+              (authorized.policy.username || "") + ":" + secret,
+            ),
           ),
-        ),
-      );
-      const credential = "Basic " + payload;
-      redactionTargets.push(credential, payload);
-      headers.set("Authorization", credential);
-      break;
+        );
+        const credential = "Basic " + payload;
+        redactionTargets.push(credential, payload);
+        headers.set("Authorization", credential);
+        break;
+      }
+      case "query_param": {
+        const name = authorized.policy.queryParamName!;
+        url.searchParams.set(name, secret);
+        // Capture the actual form encoding sent upstream, including space-to-plus
+        // conversion and punctuation escaping, rather than encodeURIComponent.
+        const field = url.searchParams
+          .toString()
+          .split("&")
+          .find((part) => part.startsWith(name + "="))!;
+        redactionTargets.push(field.slice(name.length + 1));
+        break;
+      }
+      case "body_placeholder":
+        outboundBody = outboundBody!.replace(
+          JSON.stringify(SECRET_BODY_PLACEHOLDER),
+          () => JSON.stringify(secret),
+        );
+        break;
     }
-    case "query_param": {
-      const name = authorized.policy.queryParamName!;
-      url.searchParams.set(name, secret);
-      // Capture the actual form encoding sent upstream, including space-to-plus
-      // conversion and punctuation escaping, rather than encodeURIComponent.
-      const field = url.searchParams
-        .toString()
-        .split("&")
-        .find((part) => part.startsWith(name + "="))!;
-      redactionTargets.push(field.slice(name.length + 1));
-      break;
-    }
-    case "body_placeholder":
-      break;
+  } catch {
+    throw new HttpError(502, "invalid_credential_value");
   }
   let response: Response;
   try {
     response = await pinnedFetch(
       url.toString(),
       {
-        method: params.method,
+        method,
         headers,
         body: outboundBody,
         redirect: "manual",
@@ -489,56 +646,8 @@ export async function sendAuthorizedProxy(
     if (beforeSend && error instanceof HttpError) throw error;
     throw new HttpError(502, "upstream_unavailable");
   }
-  audit({
-    at: new Date().toISOString(),
-    alias: params.secret_alias,
-    method: params.method,
-    host: url.host,
-    status: response.status,
-  });
-  if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel();
-    return {
-      status: response.status,
-      redirectBlocked: true,
-      headers: {},
-      data: null,
-    };
-  }
   const type = response.headers.get("content-type") || "";
   const mediaType = type.split(";", 1)[0].trim().toLowerCase();
-  if (params.response_mode === "git") {
-    if (
-      response.headers.has("content-encoding") &&
-      !/^identity$/i.test(response.headers.get("content-encoding") || "")
-    ) {
-      await response.body?.cancel();
-      throw new HttpError(502, "unsupported_response_type");
-    }
-    let bytes: Uint8Array;
-    try {
-      bytes = await readBytes(response, 512 * 1024);
-      inspectGitHttpResponse(bytes, type, redactionTargets);
-    } catch {
-      throw new HttpError(502, "unsafe_git_response");
-    }
-    const safeHeaders = sanitizeResponseHeaders(
-      response.headers,
-      redactionTargets,
-    );
-    delete safeHeaders.location;
-    delete safeHeaders.refresh;
-    return {
-      status: response.status,
-      headers: safeHeaders,
-      data: {
-        encoding: "base64",
-        contentType: mediaType,
-        body: Buffer.from(bytes).toString("base64"),
-      },
-      redactionsCount: 0,
-    };
-  }
   const charsetFields = type
     .split(";")
     .slice(1)
@@ -548,19 +657,19 @@ export async function sendAuthorizedProxy(
       ? /^\s*charset\s*=\s*(?:"([^"]+)"|([^";\s]+))\s*$/i.exec(charsetFields[0])
       : null;
   const charset = charsetMatch?.[1] || charsetMatch?.[2];
-  const bodyless = !response.body && [204, 205, 304].includes(response.status);
+  const redirect = response.status >= 300 && response.status < 400;
+  const bodyless =
+    !response.body &&
+    (method === "HEAD" || [204, 205, 304].includes(response.status));
+  const statusOnly =
+    redirect || bodyless || !Array.isArray(policy.response_fields);
+  const jsonType =
+    mediaType === "application/json" ||
+    /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType);
   if (
     (response.headers.has("content-encoding") &&
       !/^identity$/i.test(response.headers.get("content-encoding") || "")) ||
-    (!bodyless &&
-      !(
-        mediaType === "application/json" ||
-        /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType) ||
-        /^text\/[a-z0-9!#$&^_.+-]+$/.test(mediaType) ||
-        mediaType === "application/xml" ||
-        /^application\/[a-z0-9!#$&^_.+-]+\+xml$/.test(mediaType) ||
-        mediaType === "application/x-www-form-urlencoded"
-      )) ||
+    (!statusOnly && !jsonType) ||
     (charsetFields.length > 0 && (!charset || !/^utf-?8$/i.test(charset)))
   ) {
     await response.body?.cancel();
@@ -573,105 +682,22 @@ export async function sendAuthorizedProxy(
     if (error instanceof HttpError) throw error;
     throw new HttpError(502, "unsupported_response_encoding");
   }
-  let data: unknown = raw;
-  let originalJson: string | undefined;
+  let data: unknown;
   try {
-    data = JSON.parse(raw);
-    originalJson = raw;
+    data = allowResponseFields(
+      raw,
+      response.headers,
+      redactionTargets,
+      statusOnly ? "status_only" : policy.response_fields,
+    );
   } catch {
-    /* text response */
+    throw new HttpError(502, "unsafe_upstream_response");
   }
-  const sanitized = scrubSecretsFromPayload(
-    data,
-    redactionTargets,
-    true,
-    originalJson,
-  );
-  const safeHeaders = sanitizeResponseHeaders(
-    response.headers,
-    redactionTargets,
-  );
-  delete safeHeaders.location;
-  delete safeHeaders.refresh;
   return {
     status: response.status,
-    headers: safeHeaders,
-    data: sanitized.sanitized,
-    redactionsCount: sanitized.redactionsCount,
+    ...(redirect ? { redirectBlocked: true } : {}),
+    headers: {},
+    data,
+    redactionsCount: 0,
   };
-}
-
-function substituteBodyPlaceholder(
-  body: string,
-  secret: string,
-  contentType: string,
-): string {
-  const parameters = contentType.split(";").slice(1);
-  const charsetParameters = parameters.filter((parameter) =>
-    /^\s*charset(?:\s*=|\s*$)/i.test(parameter),
-  );
-  if (
-    charsetParameters.length > 1 ||
-    (charsetParameters.length === 1 &&
-      !/^\s*charset\s*=\s*(?:"utf-?8"|utf-?8)\s*$/i.test(charsetParameters[0]))
-  )
-    throw new HttpError(400, "unsupported_placeholder_charset");
-  const jsonType = contentType.split(";", 1)[0].trim().toLowerCase();
-  const isJson =
-    jsonType === "application/json" ||
-    /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(jsonType);
-  if (isJson) {
-    let sentinel = "__AGENTSECRET_PLACEHOLDER_SENTINEL__";
-    while (body.includes(sentinel)) sentinel += "_";
-    const markerIndex = body.indexOf(SECRET_BODY_PLACEHOLDER);
-    const inJsonString = isInsideJsonString(body, markerIndex);
-    const markerForValidation = inJsonString
-      ? sentinel
-      : JSON.stringify(sentinel);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(
-        body.replace(SECRET_BODY_PLACEHOLDER, markerForValidation),
-      );
-    } catch {
-      throw new HttpError(400, "invalid_placeholder_json");
-    }
-    if (!containsExactStringValue(parsed, sentinel))
-      throw new HttpError(400, "invalid_placeholder_json");
-
-    const replacement = inJsonString
-      ? JSON.stringify(secret).slice(1, -1)
-      : JSON.stringify(secret);
-    return body.replace(SECRET_BODY_PLACEHOLDER, () => replacement);
-  }
-  if (jsonType === "" || jsonType === "text/plain") {
-    return body.replace(SECRET_BODY_PLACEHOLDER, () => secret);
-  }
-  throw new HttpError(400, "unsupported_placeholder_content_type");
-}
-
-function isInsideJsonString(text: string, offset: number): boolean {
-  let inString = false;
-  let escaped = false;
-  for (let index = 0; index < offset; index++) {
-    const character = text[index];
-    if (escaped) {
-      escaped = false;
-    } else if (character === "\\" && inString) {
-      escaped = true;
-    } else if (character === '"') {
-      inString = !inString;
-    }
-  }
-  return inString && !escaped;
-}
-
-function containsExactStringValue(value: unknown, sentinel: string): boolean {
-  if (value === sentinel) return true;
-  if (Array.isArray(value))
-    return value.some((entry) => containsExactStringValue(entry, sentinel));
-  if (!value || typeof value !== "object") return false;
-  return Object.values(value).some((entry) =>
-    containsExactStringValue(entry, sentinel),
-  );
 }

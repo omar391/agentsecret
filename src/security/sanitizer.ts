@@ -1,49 +1,47 @@
+import { Buffer } from "node:buffer";
+
 /**
- * Sanitizes headers and response bodies before returning them to the AI agent,
- * reducing accidental reflection of known credentials. Arbitrary upstream
- * transformations are not a cryptographic information-flow boundary.
+ * Inspect the full upstream response before projecting any fields. Never return
+ * scrubbed material, headers, or a whole subtree authorized by a parent key.
  */
-export function sanitizeResponseHeaders(
+export function allowResponseFields(
+  raw: string,
   headers: Headers,
-  secretsToRedact: string[] = [],
-): Record<string, string> {
-  const result: Record<string, string> = Object.create(null);
+  targets: string[],
+  fields: string[] | "status_only" = "status_only",
+): Record<string, unknown> | null {
+  let payload: unknown;
+  let originalJson: string | undefined;
+  try {
+    payload = JSON.parse(raw);
+    originalJson = raw;
+  } catch {
+    payload = raw;
+  }
+  if (
+    scrubSecretsFromPayload([...headers], targets, false).redactionsCount ||
+    scrubSecretsFromPayload(payload, targets, false, originalJson)
+      .redactionsCount
+  )
+    throw new Error("unsafe_upstream_response");
+  if (fields === "status_only") return null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    throw new Error("invalid_response_object");
 
-  // Headers that must never be reflected back to the LLM agent
-  const strippedHeaders = new Set([
-    "set-cookie",
-    "set-cookie2",
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "www-authenticate",
-  ]);
-
-  headers.forEach((val, key) => {
-    const lower = key.toLowerCase();
-    if (
-      !strippedHeaders.has(lower) &&
-      /^(content-type|cache-control|retry-after|etag|last-modified|x-ratelimit-(limit|remaining|reset))$/.test(
-        lower,
-      )
-    ) {
-      // Also scrub any secret values present inside header values (e.g. Location or custom headers)
-      let cleanVal = val;
-      if (secretsToRedact.length > 0) {
-        const { sanitized } = scrubSecretsFromPayload(
-          cleanVal,
-          secretsToRedact,
-          false,
-        );
-        cleanVal =
-          typeof sanitized === "string" ? sanitized : JSON.stringify(sanitized);
-      }
-      result[key] = cleanVal;
-    }
-  });
-
+  const result: Record<string, unknown> = Object.create(null);
+  for (const field of fields) {
+    if (!Object.hasOwn(payload, field)) continue;
+    const value = (payload as Record<string, unknown>)[field];
+    if (value !== null && typeof value === "object") continue;
+    result[field] = value;
+  }
+  // Keep the credential-pattern and entropy guards for newly issued values,
+  // and check the exact JSON that will cross the boundary after projection.
+  if (
+    scrubSecretsFromPayload(result, targets, true, JSON.stringify(result))
+      .redactionsCount
+  )
+    throw new Error("unsafe_upstream_response");
   return result;
 }
 
@@ -93,48 +91,43 @@ export function calculateShannonEntropy(str: string): number {
   return entropy;
 }
 
-/**
- * Generates variations of a secret:
- * - raw
- * - URL-encoded
- * - Base64 standard and URL-safe
- * - JSON-escaped
- */
 function generateSecretVariations(secret: string): string[] {
   const variations = new Set<string>();
-  const trimmed = secret.trim();
-  if (!secret.length) return [];
-  variations.add(secret);
-  if (!trimmed.length) return Array.from(variations);
-
-  variations.add(trimmed);
-
-  // URL encoded
-  const urlEncoded = encodeURIComponent(trimmed);
-  if (urlEncoded !== trimmed) variations.add(urlEncoded);
-
-  // Base64 variations
-  try {
-    const b64 = btoa(trimmed);
-    variations.add(b64);
-    const b64url = b64
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_")
-      .replace(/=+$/, "");
-    if (b64url !== b64) variations.add(b64url);
-  } catch {
-    // ignore
+  for (const value of new Set([secret, secret.trim()])) {
+    if (!value) continue;
+    variations.add(value);
+    variations.add(Array.from(value).reverse().join(""));
+    variations.add(JSON.stringify(value).slice(1, -1));
+    const form = new URLSearchParams({ v: value }).toString().slice(2);
+    const bytes = Buffer.from(value, "utf8");
+    const hex = bytes.toString("hex");
+    variations.add(hex);
+    variations.add(hex.toUpperCase());
+    const percent = hex.replace(/../g, "%$&");
+    for (const encoded of [encodeURIComponent(value), form, percent]) {
+      variations.add(encoded);
+      variations.add(
+        encoded.replace(/%[A-Fa-f0-9]{2}/g, (v) => v.toLowerCase()),
+      );
+      variations.add(
+        encoded.replace(/%[A-Fa-f0-9]{2}/g, (v) => v.toUpperCase()),
+      );
+    }
+    const encodings = [bytes.toString("base64")];
+    // Preserve browser btoa's single-byte form as well as UTF-8.
+    if (/[\x80-\xff]/.test(value) && !/[^\x00-\xff]/.test(value))
+      encodings.push(btoa(value));
+    for (const base64 of encodings) {
+      for (const encoded of [
+        base64,
+        base64.replace(/\+/g, "-").replace(/\//g, "_"),
+      ]) {
+        variations.add(encoded);
+        variations.add(encoded.replace(/=+$/, ""));
+      }
+    }
   }
-
-  // JSON escaped
-  try {
-    const jsonEscaped = JSON.stringify(trimmed).slice(1, -1);
-    if (jsonEscaped !== trimmed) variations.add(jsonEscaped);
-  } catch {
-    // ignore
-  }
-
-  return Array.from(variations);
+  return [...variations];
 }
 
 /**
@@ -282,7 +275,10 @@ export function scrubSecretsFromPayload(
   }
 
   function walk(node: any, depth = 0): any {
-    if (depth > 64) return "[REDACTED:DEPTH_LIMIT]";
+    if (depth > 64) {
+      redactionsCount++;
+      return "[REDACTED:DEPTH_LIMIT]";
+    }
     if (typeof node === "string") {
       return scrubString(node);
     }
