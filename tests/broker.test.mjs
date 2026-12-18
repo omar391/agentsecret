@@ -140,8 +140,9 @@ function fixture(t, policy = read) {
               { policy: f.policy, vault: null },
               { ...principal, connectorGrantId: "fixture" },
               env,
-              () => {
-                order.push("background");
+              (event) => {
+                audits.push(event);
+                order.push("outcome");
               },
               () => {
                 order.push("recheck");
@@ -428,7 +429,11 @@ for (const via of ["execute", "capability", "connector"]) {
         async () => undefined,
       ]) {
         f.persist = failure;
-        assert.equal((await f.call({}, via)).error, "audit_unavailable");
+        // A flag in the caller's input cannot stand in for authority storage.
+        assert.equal(
+          (await f.call({ intentRecorded: true }, via)).error,
+          "audit_unavailable",
+        );
         assert.equal(f.requests, 0);
       }
       f.order.length = 0;
@@ -443,12 +448,16 @@ for (const via of ["execute", "capability", "connector"]) {
       assert.deepEqual(
         f.order,
         via === "connector"
-          ? ["audit", "recheck", "dispatch"]
+          ? ["audit", "recheck", "dispatch", "outcome"]
           : ["audit", "dispatch"],
       );
-      assert.equal(f.audits.length, 4);
+      assert.equal(f.audits.length, via === "connector" ? 5 : 4);
       assert.equal(JSON.stringify(f.audits).includes("private"), false);
       assert.equal(f.audits[3].event, "proxy_intent");
+      if (via === "connector") {
+        assert.equal(f.audits[4].event, "proxy_outcome");
+        assert.equal(f.audits[4].status, 200);
+      }
     },
   );
 }

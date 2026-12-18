@@ -31,6 +31,7 @@ export type BrokerPolicy = SecretPolicy & {
   response_fields?: string[] | "status_only";
 };
 export type AuthorizedProxy = {
+  intentRecorded?: true;
   policy: BrokerPolicy;
   vault: Envelope | null;
   connection?: (VaultConnection & { envelope: Envelope }) | null;
@@ -522,7 +523,7 @@ export async function sendAuthorizedProxy(
   authorized: AuthorizedProxy,
   principal: Principal,
   env: Env,
-  _legacyAudit?: (event: unknown) => void,
+  auditOutcome?: (event: unknown) => void,
   beforeSend?: () => void,
 ) {
   if (
@@ -568,10 +569,12 @@ export async function sendAuthorizedProxy(
     host: url.host,
   };
   try {
-    // The kernel's legacy connector callback schedules background work and
-    // cannot acknowledge persistence. Require the authority's own receipt on
-    // every path, before even contacting the vault.
-    if ((await persistIntent(env, principal, intent)) !== true)
+    // Only the authority can acknowledge the intent in its authorization
+    // transaction. Without that receipt, persist it before contacting the vault.
+    if (
+      authorized.intentRecorded !== true &&
+      (await persistIntent(env, principal, intent)) !== true
+    )
       throw new Error();
   } catch {
     throw new HttpError(503, "audit_unavailable");
@@ -646,6 +649,14 @@ export async function sendAuthorizedProxy(
     if (beforeSend && error instanceof HttpError) throw error;
     throw new HttpError(502, "upstream_unavailable");
   }
+  auditOutcome?.({
+    event: "proxy_outcome",
+    at: new Date().toISOString(),
+    alias: params.secret_alias,
+    method,
+    host: url.host,
+    status: response.status,
+  });
   const type = response.headers.get("content-type") || "";
   const mediaType = type.split(";", 1)[0].trim().toLowerCase();
   const charsetFields = type

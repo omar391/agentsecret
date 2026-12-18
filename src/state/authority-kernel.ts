@@ -3301,9 +3301,14 @@ export class AuthorityKernel {
         );
         if (pending) return pending;
         if (preparing || dispatchingConnector) return true;
-        this.proxyIntent(policy.alias, String(c.url), String(c.method));
+        const intentRecorded = this.proxyIntent(
+          policy.alias,
+          String(c.url),
+          String(c.method),
+        );
         this.put(key, used + 1, now() + 70 * 86400);
         return {
+          intentRecorded,
           policy,
           vault: connection?.envelope || this.get("vault"),
           connection,
@@ -3470,12 +3475,17 @@ export class AuthorityKernel {
         const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
         const used = this.get<number>(usageKey) || 0;
         if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
-        this.proxyIntent(policy.alias, capability.url, capability.method);
+        const intentRecorded = this.proxyIntent(
+          policy.alias,
+          capability.url,
+          capability.method,
+        );
         this.put(usageKey, used + 1, now() + 70 * 86400);
         // Consume before upstream dispatch. A network error must not make the same capability
         // eligible for a second, ambiguous write attempt.
         this.remove(key);
         return {
+          intentRecorded,
           policy,
           vault: connection?.envelope || this.get("vault"),
           connection,
@@ -3683,6 +3693,7 @@ export class AuthorityKernel {
         host: new URL(url).host,
         method,
       });
+      return true as const;
     } catch {
       throw new HttpError(503, "audit_unavailable");
     }
