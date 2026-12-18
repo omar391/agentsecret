@@ -7,15 +7,14 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import crypto, { createHash, randomBytes } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
-import {
+import fs, {
   mkdtempSync,
   rmSync,
   existsSync,
   statSync,
   readFileSync,
-  accessSync,
   chmodSync,
   mkdirSync,
   writeFileSync,
@@ -51,7 +50,7 @@ export interface RunStageResult {
   stage: string;
   exitCode: number | null;
   signal: string | null;
-  audit?: unknown;
+  audit?: { credentialsEmpty: true } | { policyVerified: true };
   error?: string;
 }
 
@@ -84,9 +83,7 @@ export interface RunOptions {
   stderr?: NodeJS.WritableStream;
   auditCaptureLimit?: number;
   /**
-   * Policy audit verifier. The default enforces the T-015 sbx contract
-   * against the captured policy listings; tests may inject a verifier to
-   * exercise the surrounding lifecycle mechanics.
+   * Optional extra checks after the mandatory T-015 policy verification.
    */
   verifyPolicyAudit?: (
     audits: {
@@ -157,17 +154,47 @@ export class RunSpecLikeError extends Error {
   }
 }
 
-export function supervisorCandidates(
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  const candidates: string[] = [];
-  if (env.AGENTSECRET_SUPERVISOR) candidates.push(env.AGENTSECRET_SUPERVISOR);
-  const configDir = env.AGENTSECRET_CONFIG_DIR;
-  if (configDir)
-    candidates.push(join(configDir, "bin", "agentsecret-supervisor"));
-  candidates.push("/usr/local/bin/agentsecret-supervisor");
-  candidates.push("/opt/homebrew/bin/agentsecret-supervisor");
-  return candidates;
+// T-015 managed Git acceptance, aarch64-apple-darwin bundle f6ec9ee3…
+// This is the SHA-256 of the entrypoint, not of the bundle manifest.
+const TRUST_DIR = "/Library/AgentSecret";
+const SUPERVISOR = TRUST_DIR + "/agentsecret-supervisor";
+const SUPERVISOR_SHA256 =
+  "7862f83816266210296a21a2adf0dcabb202afe256606d368cad5284b2a5927b";
+
+// Check every component before use. A digest alone would leave a writable
+// path replaceable between hashing, docker-plan and subsequent MCP launches.
+function protectedFile(path: string): boolean {
+  for (const component of ["/", "/Library", TRUST_DIR, path]) {
+    const stat = fs.lstatSync(component);
+    if (
+      stat.uid !== 0 ||
+      (stat.mode & 0o022) !== 0 ||
+      !(component === path ? stat.isFile() : stat.isDirectory())
+    )
+      return false;
+    try {
+      fs.accessSync(component, fs.constants.W_OK);
+      return false;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EACCES" && code !== "EROFS") return false;
+    }
+  }
+  return true;
+}
+
+function supervisorVerified(explicit?: string): boolean {
+  try {
+    return (
+      process.env.AGENTSECRET_SUPERVISOR === undefined &&
+      (explicit === undefined || explicit === SUPERVISOR) &&
+      protectedFile(SUPERVISOR) &&
+      isExecutable(SUPERVISOR) &&
+      crypto.hash("sha256", fs.readFileSync(SUPERVISOR)) === SUPERVISOR_SHA256
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function sbxCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -217,11 +244,8 @@ export async function buildRunPlan(
   scratchParent: string;
   cleanupScratch(): void;
 }> {
-  const supervisor = resolveBinary(
-    supervisorCandidates(),
-    options.supervisorPath,
-  );
-  if (!supervisor) throw new RunSpecLikeError("supervisor_unavailable");
+  if (!supervisorVerified(options.supervisorPath))
+    throw new RunSpecLikeError("supervisor_integrity_unverified");
   const sbx = resolveBinary(sbxCandidates(), options.sbxPath);
   if (!sbx) throw new RunSpecLikeError("sbx_unavailable");
 
@@ -251,7 +275,7 @@ export async function buildRunPlan(
   const runArgv = options.runArgv ?? defaultArgvRunner;
   const result = await runArgv(
     [
-      supervisor,
+      SUPERVISOR,
       "docker-plan",
       "--host-root",
       options.hostRoot,
@@ -260,7 +284,7 @@ export async function buildRunPlan(
       "--sandbox-name",
       sandboxName,
     ],
-    { env: scrubEnv(process.env, []), stdin: requestJson },
+    { env: {}, stdin: requestJson },
   );
 
   const cleanupScratch = () => {
@@ -273,10 +297,7 @@ export async function buildRunPlan(
 
   if (result.error || result.exitCode !== 0) {
     cleanupScratch();
-    const detail = (result.stderr || result.error || "unknown")
-      .trim()
-      .slice(0, 120);
-    throw new RunSpecLikeError("plan_failed:" + detail);
+    throw new RunSpecLikeError("plan_failed");
   }
 
   let plan: SbxArgvPlan;
@@ -317,6 +338,7 @@ export const defaultArgvRunner: ArgvRunner = (argv, options) =>
       detached: true,
     });
     let stdout = "";
+    let truncated = false;
     let stderr = "";
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
@@ -473,8 +495,8 @@ export const defaultArgvRunner: ArgvRunner = (argv, options) =>
         writeOutput(child.stdout!, options.stdout, chunk);
       } else {
         const decoded = stdoutDecoder.write(chunk);
-        if (stdout.length < captureLimit)
-          stdout += decoded.slice(0, captureLimit - stdout.length);
+        if (stdout.length + decoded.length > captureLimit) truncated = true;
+        if (!truncated) stdout += decoded;
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -505,14 +527,17 @@ export const defaultArgvRunner: ArgvRunner = (argv, options) =>
       finish({ exitCode: null, signal: null, error: error.message }),
     );
     child.on("close", (code, signal) => {
-      if (!options.stdout && stdout.length < captureLimit)
-        stdout += stdoutDecoder.end().slice(0, captureLimit - stdout.length);
+      if (!options.stdout) {
+        const tail = stdoutDecoder.end();
+        if (stdout.length + tail.length > captureLimit) truncated = true;
+        if (!truncated) stdout += tail;
+      }
       if (!options.stderr && stderr.length < captureLimit)
         stderr += stderrDecoder.end().slice(0, captureLimit - stderr.length);
       finish({
         exitCode: code,
         signal,
-        stdout: options.stdout ? undefined : stdout,
+        stdout: options.stdout || truncated ? undefined : stdout,
         stderr: options.stderr ? undefined : stderr,
       });
     });
@@ -535,7 +560,13 @@ export function isCredentialEmpty(value: unknown): boolean {
 export function parseAuditJson(stdout: string | undefined): unknown {
   if (!stdout) throw new RunSpecLikeError("audit_empty_output");
   try {
-    return JSON.parse(stdout);
+    const parsed: unknown = JSON.parse(stdout);
+    // No audit token in the accepted vocabulary contains whitespace.
+    // Reject duplicate keys (JSON.parse would silently keep the last),
+    // alternate encodings and any bytes outside the verified document.
+    if (JSON.stringify(parsed) !== stdout.replace(/[ \t\r\n]/gu, ""))
+      throw new Error();
+    return parsed;
   } catch {
     throw new RunSpecLikeError("audit_invalid_json");
   }
@@ -546,7 +577,19 @@ export function verifySecretAudit(
   stage: string,
 ): void {
   const parsed = parseAuditJson(stdout);
-  if (!isCredentialEmpty(parsed))
+  // Empty values under arbitrary keys can themselves carry credentials.
+  const empty = Array.isArray(parsed)
+    ? parsed.length === 0
+    : typeof parsed === "object" &&
+      parsed !== null &&
+      Object.entries(parsed).every(([key, value]) =>
+        key === "env_only_count"
+          ? value === 0
+          : ["secrets", "custom_secrets", "shadowed_services"].includes(key) &&
+            Array.isArray(value) &&
+            value.length === 0,
+      );
+  if (!empty)
     throw new RunSpecLikeError("unapproved_credential_mapping:" + stage);
 }
 
@@ -577,6 +620,57 @@ function declaredEgress(plan: SbxArgvPlan): DeclaredEgress[] {
   return out;
 }
 
+// The semantic verifier permits opaque vendor metadata (including arbitrary
+// names, reasons and provenance). No free-form fields are qualified here.
+function checkPolicyVocabulary(
+  stdout: string | undefined,
+  declared: DeclaredEgress[],
+  sandboxName: string,
+): void {
+  const allowed = new Set([
+    "global",
+    "sandbox:" + sandboxName,
+    sandboxName,
+    "network",
+    "http",
+    "allow",
+    "deny",
+    "active",
+    "inactive",
+    "**",
+    "net:connect:tcp",
+    "net:connect:udp",
+    ...declared.flatMap(({ host, method, path }) => [host, method, path]),
+  ]);
+  const fields = new Set([
+    "rules",
+    "scope",
+    "sandbox_id",
+    "resource_type",
+    "decision",
+    "status",
+    "resources",
+    "actions",
+    "methods",
+    "http_targets",
+    "host",
+    "path",
+  ]);
+  const valid = (value: unknown): boolean => {
+    if (typeof value === "string") return allowed.has(value);
+    if (Array.isArray(value)) return value.every(valid);
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      Object.entries(value).every(
+        ([key, item]) => fields.has(key) && valid(item),
+      )
+    );
+  };
+  if (!valid(parseAuditJson(stdout)))
+    throw new PolicyAuditError("policy_audit_unexpected_field");
+}
+
 export async function executeSbxPlan(
   plan: SbxArgvPlan,
   sbxPath: string,
@@ -599,12 +693,12 @@ export async function executeSbxPlan(
     stage: string,
     argv: string[],
     opts: {
-      capture?: boolean;
+      audit?: boolean;
       stdin?: string;
       stream?: boolean;
       signal?: AbortSignal;
     } = {},
-  ): Promise<ArgvRunResult> => {
+  ) => {
     if (
       expectedSbxSha256 !== undefined &&
       !sbxDigestMatches(sbxPath, expectedSbxSha256)
@@ -622,14 +716,28 @@ export async function executeSbxPlan(
       stderr: opts.stream ? options.stderr : undefined,
       captureStdoutLimit: auditLimit,
     });
-    stages.push({
+    const record: RunStageResult = {
       stage,
       exitCode: result.exitCode,
-      signal: result.signal,
-      audit: opts.capture ? safeParse(result.stdout) : undefined,
-      error: result.error,
-    });
-    return result;
+      signal: opts.audit ? null : result.signal,
+    };
+    if (result.error)
+      record.error =
+        opts.stream && result.error === "output_drain_timeout"
+          ? "output_drain_timeout"
+          : opts.stream
+            ? "output_stream_error"
+            : "stage_failed";
+    stages.push(record);
+    if (
+      opts.audit &&
+      (result.signal ||
+        result.stderr ||
+        result.error ||
+        (result.stdout?.length ?? 0) > auditLimit)
+    )
+      throw new RunSpecLikeError("audit_failed");
+    return { ...result, error: record.error, record };
   };
 
   const requireOk = (stage: string, result: ArgvRunResult) => {
@@ -641,67 +749,52 @@ export async function executeSbxPlan(
       );
   };
 
+  const policyAudit = async (stage: string, argv: string[]) => {
+    const result = await run(stage, argv, { audit: true });
+    requireOk(stage, result);
+    checkPolicyVocabulary(result.stdout, egress, plan.sandbox_name);
+    return result;
+  };
+
   let sandboxCreated = false;
   try {
-    const globalAudit = await run(
-      "global_credential_audit",
-      plan.global_credential_audit,
-      {
-        capture: true,
-      },
-    );
-    requireOk("global_credential_audit", globalAudit);
-    verifySecretAudit(globalAudit.stdout, "global");
+    for (const scope of ["global", "sandbox"] as const) {
+      const stage = `${scope}_credential_audit` as const;
+      const result = await run(stage, plan[stage], { audit: true });
+      requireOk(stage, result);
+      verifySecretAudit(result.stdout, scope);
+      result.record.audit = { credentialsEmpty: true };
+    }
 
-    const sandboxAudit = await run(
-      "sandbox_credential_audit",
-      plan.sandbox_credential_audit,
-      { capture: true },
-    );
-    requireOk("sandbox_credential_audit", sandboxAudit);
-    verifySecretAudit(sandboxAudit.stdout, "sandbox");
-
-    const accountAudit = await run(
+    const accountAudit = await policyAudit(
       "account_policy_audit",
       plan.account_policy_audit,
-      {
-        capture: true,
-      },
     );
-    requireOk("account_policy_audit", accountAudit);
 
     const create = await run("create", plan.create);
     requireOk("create", create);
     sandboxCreated = true;
 
-    const sandboxPolicy = await run(
+    const sandboxPolicy = await policyAudit(
       "sandbox_policy_audit",
       plan.sandbox_policy_audit,
-      { capture: true },
     );
-    requireOk("sandbox_policy_audit", sandboxPolicy);
 
     for (const [index, argv] of plan.allow_rules.entries()) {
       const grant = await run("allow_rule_" + index, argv);
       requireOk("allow_rule_" + index, grant);
     }
 
-    const verify = await run("verify_policy", plan.verify_policy, {
-      capture: true,
-    });
-    requireOk("verify_policy", verify);
-
-    const verifyPolicyAudit =
-      options.verifyPolicyAudit ?? verifyRuntimePolicyAudit;
-    verifyPolicyAudit(
-      {
-        account: accountAudit.stdout,
-        sandbox: sandboxPolicy.stdout,
-        verify: verify.stdout,
-      },
-      egress,
-      plan.sandbox_name,
-    );
+    const verify = await policyAudit("verify_policy", plan.verify_policy);
+    const audits = {
+      account: accountAudit.stdout,
+      sandbox: sandboxPolicy.stdout,
+      verify: verify.stdout,
+    };
+    verifyRuntimePolicyAudit(audits, egress, plan.sandbox_name);
+    options.verifyPolicyAudit?.(audits, egress, plan.sandbox_name);
+    for (const result of [accountAudit, sandboxPolicy, verify])
+      result.record.audit = { policyVerified: true };
 
     if (
       plan.create.length > 0 &&
@@ -747,10 +840,13 @@ export async function executeSbxPlan(
   } catch (error) {
     if (error instanceof PolicyAuditError) {
       receipt.status = "policy_refused";
-      receipt.reason = error.code;
+      // PolicyAuditError may suffix its code with an untrusted rule key.
+      receipt.reason = error.code.split(":", 1)[0];
     } else if (error instanceof RunSpecLikeError) {
       receipt.status =
-        error.code.startsWith("unapproved_") || error.code.startsWith("policy_")
+        error.code.startsWith("unapproved_") ||
+        error.code.startsWith("audit_") ||
+        error.code.startsWith("policy_")
           ? "policy_refused"
           : "failed";
       receipt.reason = error.code;
@@ -768,8 +864,7 @@ export async function executeSbxPlan(
       plan.mcp_unload
     ) {
       try {
-        const unload = await run("mcp_unload", plan.mcp_unload, {
-          capture: true,
+        await run("mcp_unload", plan.mcp_unload, {
           signal: AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
         });
       } catch {
@@ -779,7 +874,6 @@ export async function executeSbxPlan(
     if ((plan.mcp_remove?.length ?? 0) > 0 && plan.mcp_remove) {
       try {
         await run("mcp_remove", plan.mcp_remove, {
-          capture: true,
           signal: AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
         });
       } catch {
@@ -789,7 +883,6 @@ export async function executeSbxPlan(
     if (sandboxCreated || plan.remove.length > 0) {
       try {
         const remove = await run("remove", plan.remove, {
-          capture: true,
           signal: AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
         });
         receipt.cleanup.sandboxRemoved = remove.exitCode === 0 && !remove.error;
@@ -818,15 +911,6 @@ export async function executeSbxPlan(
     }
   }
   return receipt;
-}
-
-function safeParse(stdout: string | undefined): unknown {
-  if (!stdout) return undefined;
-  try {
-    return JSON.parse(stdout);
-  } catch {
-    return { _unparsed: stdout.slice(0, 512) };
-  }
 }
 
 export async function runGuestCommand(
@@ -902,7 +986,7 @@ function resolvePinnedSbx(explicit?: string): string | undefined {
 
 function isExecutable(path: string): boolean {
   try {
-    accessSync(path, 1);
+    fs.accessSync(path, fs.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -961,54 +1045,62 @@ export function pinSbxRuntime(
   }
 }
 
+// The installer owns the receipt and the actual T-015 evidence. Re-derive
+// every byte from pinned inputs, the current uid and the canonical config
+// directory. The local entry only links to this installation. Never read
+// through it or accept a caller-written copy, even a byte-identical one.
+const SYSTEM_RECEIPT = TRUST_DIR + "/runtime-qualified.json";
+const EVIDENCE = TRUST_DIR + "/t015-microvm-qualification.md";
+
+function authorizedReceipt(configDir: string): boolean {
+  if (
+    !supervisorVerified() ||
+    !protectedFile(SYSTEM_RECEIPT) ||
+    !protectedFile(EVIDENCE) ||
+    crypto.hash("sha256", fs.readFileSync(EVIDENCE)) !== T015_EVIDENCE_SHA256
+  )
+    return false;
+  const expected = Buffer.from(
+    JSON.stringify({
+      schema: "agentsecret.runtime-qualified/v2",
+      uid: process.getuid!(),
+      config_sha256: crypto.hash("sha256", fs.realpathSync(configDir)),
+      supervisor_sha256: SUPERVISOR_SHA256,
+      sbx_version: SBX_QUALIFIED_VERSION,
+      sbx_sha256: SBX_QUALIFIED_SHA256,
+      evidence_sha256: T015_EVIDENCE_SHA256,
+    }) + "\n",
+  );
+  return fs.readFileSync(SYSTEM_RECEIPT).equals(expected);
+}
+
 export function runtimeQualified(configDir?: string): boolean {
   if (!configDir) return false;
-  let receipt: unknown;
   try {
-    receipt = JSON.parse(
-      readFileSync(join(configDir, "runtime-qualified.json"), "utf8"),
+    return (
+      fs.readlinkSync(join(configDir, "runtime-qualified.json")) ===
+        SYSTEM_RECEIPT && authorizedReceipt(configDir)
     );
   } catch {
     return false;
   }
-  if (typeof receipt !== "object" || receipt === null) return false;
-  const record = receipt as Record<string, unknown>;
-  const keys = [
-    "schema",
-    "sbx_version",
-    "sbx_sha256",
-    "evidence_sha256",
-    "qualified_at",
-  ];
-  return (
-    Object.keys(record).length === keys.length &&
-    keys.every((key) => Object.hasOwn(record, key)) &&
-    record.schema === "agentsecret.runtime-qualified/v1" &&
-    record.sbx_version === SBX_QUALIFIED_VERSION &&
-    record.sbx_sha256 === SBX_QUALIFIED_SHA256 &&
-    record.evidence_sha256 === T015_EVIDENCE_SHA256 &&
-    typeof record.qualified_at === "string" &&
-    Number.isFinite(Date.parse(record.qualified_at))
-  );
 }
 
 export function writeRuntimeQualificationReceipt(configDir: string): void {
-  mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const receiptPath = join(configDir, "runtime-qualified.json");
-  writeFileSync(
-    receiptPath,
-    JSON.stringify(
-      {
-        schema: "agentsecret.runtime-qualified/v1",
-        sbx_version: SBX_QUALIFIED_VERSION,
-        sbx_sha256: SBX_QUALIFIED_SHA256,
-        evidence_sha256: T015_EVIDENCE_SHA256,
-        qualified_at: new Date().toISOString(),
-      },
-      null,
-      2,
-    ) + "\n",
-    { mode: 0o600 },
-  );
-  chmodSync(receiptPath, 0o600);
+  try {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    if (!authorizedReceipt(configDir))
+      throw new RunSpecLikeError("runtime_not_qualified");
+    // Replace the directory entry without following a caller-provided link.
+    const temp = mkdtempSync(join(configDir, ".qualification-"));
+    try {
+      const file = join(temp, "receipt");
+      fs.symlinkSync(SYSTEM_RECEIPT, file);
+      fs.renameSync(file, join(configDir, "runtime-qualified.json"));
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  } catch {
+    throw new RunSpecLikeError("runtime_not_qualified");
+  }
 }
