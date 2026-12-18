@@ -24,6 +24,7 @@ import {
   isWellFormedUnicode,
   parseConnectReference,
   random,
+  referenceTenant,
 } from "../src/security/primitives";
 import { SECRET_BODY_PLACEHOLDER } from "../src/constants";
 import { VERSION } from "../src/version";
@@ -114,6 +115,9 @@ import {
 import { realpathSync } from "node:fs";
 const args = process.argv.slice(2);
 const command = args.shift() || "help";
+const workloadRequest = command === "request" && args.includes("--workload");
+const statusOnly =
+  workloadRequest || (command === "request" && args.includes("--status-only"));
 const operation = new AbortController();
 let signalExitCode: number | undefined;
 let proxyCapabilityRedemptionStarted = false;
@@ -527,31 +531,40 @@ async function login(server: string, device: boolean, writeAccess = false) {
   );
 }
 async function ci(server: string) {
-  let assertion = process.env.AGENTSECRET_OIDC_TOKEN;
-  if (
-    !assertion &&
-    process.env.ACTIONS_ID_TOKEN_REQUEST_URL &&
-    process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
-  ) {
-    const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+  // Actions can mint a new assertion for every invocation. Never fall back to
+  // a pre-issued assertion if that exchange is misconfigured or fails.
+  const endpoint = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const bearer = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  let assertion: unknown;
+  if (endpoint || bearer) {
+    if (!endpoint || !bearer)
+      throw new Error("Incomplete workload assertion configuration.");
+    const url = new URL(endpoint);
     if (
       url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.port ||
       !url.hostname.endsWith(".actions.githubusercontent.com")
     )
       throw new Error("Untrusted workload assertion endpoint.");
     url.searchParams.set("audience", server);
     const response = await fetch(url, {
       headers: {
-        Authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+        Authorization: "Bearer " + bearer,
       },
       redirect: "error",
       signal: requestSignal(15000),
     });
     if (!response.ok) throw new Error("Workload assertion unavailable.");
-    assertion = ((await response.json()) as any).value;
+    assertion = ((await response.json()) as { value?: unknown }).value;
     operation.signal.throwIfAborted();
+  } else {
+    // Other issuers supply a single-use assertion. The authority checks replay.
+    assertion = process.env.AGENTSECRET_OIDC_TOKEN;
   }
-  if (!assertion) throw new Error("No CI identity assertion is configured.");
+  if (typeof assertion !== "string" || !assertion || assertion.length > 16384)
+    throw new Error("No CI identity assertion is configured.");
   const keys = await createSigningPair();
   const result = await post(
     server,
@@ -559,17 +572,18 @@ async function ci(server: string) {
     { oidc_token: assertion },
     keys,
   );
-  if (!result.res.ok)
-    throw new Error("Workload exchange denied: " + result.data.error);
-  const tokenParts = String(result.data.access_token).split(".");
-  let tenant = "federated";
-  if (tokenParts[0] === "as2" && tokenParts[1]) {
-    try {
-      tenant = Buffer.from(tokenParts[1], "base64url").toString("utf8");
-    } catch {
-      throw new Error("Workload exchange returned an invalid session token.");
-    }
-  }
+  if (!result.res.ok) throw new Error("Workload exchange denied.");
+  if (
+    typeof result.data?.access_token !== "string" ||
+    !Number.isSafeInteger(result.data.expires_in) ||
+    result.data.expires_in <= 0
+  )
+    throw new Error("Workload exchange returned an invalid session.");
+  const tenant = workloadRequest
+    ? referenceTenant(result.data.access_token, "as2")
+    : Buffer.from(result.data.access_token.split(".")[1], "base64url").toString(
+        "utf8",
+      );
   return {
     server,
     tenant,
@@ -588,6 +602,10 @@ let cached:
     }
   | undefined;
 async function credentials() {
+  if (workloadRequest)
+    return ci(
+      serverOrigin(option("server") || process.env.AGENTSECRET_SERVER || ""),
+    );
   if (cached && cached.expiresAt > Date.now() + 30000) return cached;
   const stored = load();
   if (stored && !validLocalSession(stored))
@@ -598,14 +616,16 @@ async function credentials() {
     option("server") || process.env.AGENTSECRET_SERVER || stored?.server || "",
   );
   if (
-    process.env.AGENTSECRET_OIDC_TOKEN ||
-    process.env.ACTIONS_ID_TOKEN_REQUEST_URL
+    command !== "request" &&
+    !stored &&
+    (process.env.AGENTSECRET_OIDC_TOKEN ||
+      process.env.ACTIONS_ID_TOKEN_REQUEST_URL)
   )
     return (cached = await ci(server));
   if (!stored || stored.server !== server || stored.expiresAt <= Date.now()) {
-    if (!process.stdin.isTTY)
+    if (statusOnly || !process.stdin.isTTY)
       throw new Error(
-        "Authenticate first with agentsecret login --server <origin> --device, or configure CI federation.",
+        "Authenticate first with agentsecret login --server <origin> --device, or use request --workload for CI.",
       );
     await login(server, args.includes("--device"), args.includes("--write"));
     return credentials();
@@ -1827,6 +1847,50 @@ async function storeBrowserCapture(
   }
 }
 
+function upstreamStatus(text: string): number {
+  const invalid = new Error("Broker returned an invalid proxy response.");
+  let envelope;
+  try {
+    envelope = JSON.parse(text);
+    if (hasDuplicateJsonKeys(text)) throw invalid;
+  } catch {
+    throw invalid;
+  }
+  if (
+    !envelope ||
+    typeof envelope !== "object" ||
+    Array.isArray(envelope) ||
+    !Number.isInteger(envelope.status) ||
+    envelope.status < 100 ||
+    envelope.status > 599 ||
+    (envelope.redirectBlocked !== undefined &&
+      envelope.redirectBlocked !==
+        (envelope.status >= 300 && envelope.status < 400)) ||
+    Object.keys(envelope).some(
+      (key) =>
+        ![
+          "status",
+          "headers",
+          "data",
+          "redactionsCount",
+          "redirectBlocked",
+        ].includes(key),
+    ) ||
+    (envelope.headers !== undefined &&
+      (!envelope.headers ||
+        typeof envelope.headers !== "object" ||
+        Array.isArray(envelope.headers) ||
+        Object.values(envelope.headers).some(
+          (value) => typeof value !== "string",
+        ))) ||
+    (envelope.redactionsCount !== undefined &&
+      (!Number.isSafeInteger(envelope.redactionsCount) ||
+        envelope.redactionsCount < 0))
+  )
+    throw invalid;
+  return envelope.status;
+}
+
 async function brokerProxyWithCapability(value: unknown) {
   const requestBody = JSON.stringify(value);
   if (Buffer.byteLength(requestBody, "utf8") > 60 * 1024)
@@ -2046,7 +2110,7 @@ async function readSecretInput(): Promise<string> {
 async function main() {
   if (command === "help" || command === "--help" || command === "-h") {
     console.log(
-      "agentsecret login --server <HTTPS origin> [--device] [--write] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin]\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
+      "agentsecret login --server <HTTPS origin> [--device] [--write] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin] [--workload] [--status-only]\n--workload exchanges a fresh OIDC assertion and implies --status-only. Status output contains only status (null if unavailable) and ok.\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
     );
     console.log(
       "agentsecret secrets fulfill --request-id <id>   # complete an existing pending service-account request locally; hidden value prompt",
@@ -4176,6 +4240,8 @@ async function main() {
       "--data",
       "--stdin",
       "--server",
+      "--workload",
+      "--status-only",
     ];
     if (
       requestOptions.some(
@@ -4183,6 +4249,8 @@ async function main() {
       )
     )
       throw new Error("Use each request option at most once.");
+    if (args.some((arg) => /^--(?:workload|status-only)=/.test(arg)))
+      throw new Error("Use --workload and --status-only without values.");
     const data = option("data");
     const stdinMode = args.includes("--stdin");
     if (stdinMode && data !== undefined)
@@ -4240,9 +4308,15 @@ async function main() {
       ...(body === undefined ? {} : { body }),
       ...(headers === undefined ? {} : { headers }),
     });
-    const text = await response.text();
-    console.log(text);
-    if (!response.ok) process.exitCode = 1;
+    if (!response.ok || response.redirected)
+      throw new Error("Broker rejected the request.");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(
+      await response.arrayBuffer(),
+    );
+    const status = upstreamStatus(text);
+    const ok = status >= 200 && status < 300;
+    console.log(statusOnly ? JSON.stringify({ status, ok }) : text);
+    if (!ok) process.exitCode = 1;
     return;
   }
   if (command === "mcp") {
@@ -4382,6 +4456,11 @@ async function main() {
   throw new Error("Unknown command. Run agentsecret --help.");
 }
 main().catch((error) => {
+  if (statusOnly) {
+    console.log(JSON.stringify({ status: null, ok: false }));
+    process.exitCode = signalExitCode || 1;
+    return;
+  }
   if (operation.signal.aborted) {
     if (command === "request" && !proxyCapabilityRedemptionStarted)
       console.error(
