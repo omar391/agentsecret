@@ -579,11 +579,7 @@ async function ci(server: string) {
     result.data.expires_in <= 0
   )
     throw new Error("Workload exchange returned an invalid session.");
-  const tenant = workloadRequest
-    ? referenceTenant(result.data.access_token, "as2")
-    : Buffer.from(result.data.access_token.split(".")[1], "base64url").toString(
-        "utf8",
-      );
+  const tenant = referenceTenant(result.data.access_token, "as2");
   return {
     server,
     tenant,
@@ -615,13 +611,6 @@ async function credentials() {
   const server = serverOrigin(
     option("server") || process.env.AGENTSECRET_SERVER || stored?.server || "",
   );
-  if (
-    command !== "request" &&
-    !stored &&
-    (process.env.AGENTSECRET_OIDC_TOKEN ||
-      process.env.ACTIONS_ID_TOKEN_REQUEST_URL)
-  )
-    return (cached = await ci(server));
   if (!stored || stored.server !== server || stored.expiresAt <= Date.now()) {
     if (statusOnly || !process.stdin.isTTY)
       throw new Error(

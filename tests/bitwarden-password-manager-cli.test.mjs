@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
+import { assertPrivateOutput } from "./companion-device-fixture.mjs";
 
 const root = new URL("../", import.meta.url).pathname;
 
@@ -40,9 +40,6 @@ for (const [configuration, serverUrl, statusServerUrl] of [
       connectionRevision,
       providerMode,
     };
-    const key = createHash("sha256")
-      .update(JSON.stringify(binding))
-      .digest("base64url");
     const itemId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const reference = `${itemId}#/login/password`;
     const secretValue = "synthetic-bwpm-secret-value";
@@ -57,9 +54,11 @@ for (const [configuration, serverUrl, statusServerUrl] of [
       `import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
+import { installDeviceSession } from ${JSON.stringify(new URL("./companion-device-fixture.mjs", import.meta.url).href)};
 Object.defineProperty(process, 'platform', { value: 'darwin' });
 const storage = new Map();
 const binding = ${JSON.stringify(binding)};
+const checkDevice = await installDeviceSession(storage, binding);
 const key = createHash('sha256').update(JSON.stringify(binding)).digest('base64url');
 storage.set('AgentSecret-provider-v2:' + key, Buffer.from(${JSON.stringify(JSON.stringify(providerRecord))}).toString('base64url'));
 const itemId = ${JSON.stringify(itemId)};
@@ -114,9 +113,7 @@ child.execFileSync = (command, args, options = {}) => {
 syncBuiltinESMExports();
 globalThis.fetch = async (url, options = {}) => {
   const parsed = new URL(String(url));
-  if (parsed.pathname === '/oauth/token/oidc') {
-    return new Response(JSON.stringify({ access_token: 'as2.' + Buffer.from(${JSON.stringify(tenant)}).toString('base64url') + '.synthetic', expires_in: 900 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }
+  checkDevice(parsed, options.headers);
   if (parsed.pathname === '/mcp') {
     const request = JSON.parse(options.body);
     if (request.params.name === 'secrets_find') {
@@ -131,6 +128,10 @@ globalThis.fetch = async (url, options = {}) => {
 };
 `,
     );
+    const environment = {
+      HOME: folder,
+      AGENTSECRET_CONFIG_DIR: folder,
+    };
     const result = spawnSync(
       process.execPath,
       [
@@ -148,12 +149,12 @@ globalThis.fetch = async (url, options = {}) => {
       ],
       {
         encoding: "utf8",
-        env: {
-          ...process.env,
-          AGENTSECRET_SERVER: server,
-          AGENTSECRET_OIDC_TOKEN: "synthetic-assertion",
-        },
+        env: environment,
       },
+    );
+    assertPrivateOutput(
+      result,
+      /synthetic-bwpm-secret-value|bwpm@example\.invalid|synthetic-bwpm-user/,
     );
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout), {
@@ -161,10 +162,6 @@ globalThis.fetch = async (url, options = {}) => {
       provider: "bitwarden-password-manager",
       reference,
     });
-    assert.doesNotMatch(
-      result.stdout + result.stderr,
-      /synthetic-bwpm-secret-value|bwpm@example\.invalid|synthetic-bwpm-user/,
-    );
 
     const offline = spawnSync(
       process.execPath,
@@ -184,18 +181,16 @@ globalThis.fetch = async (url, options = {}) => {
       {
         encoding: "utf8",
         env: {
-          ...process.env,
-          AGENTSECRET_SERVER: server,
-          AGENTSECRET_OIDC_TOKEN: "synthetic-assertion",
+          ...environment,
           BWP_TEST_SYNC_FAIL: "1",
         },
       },
     );
-    assert.notEqual(offline.status, 0);
-    assert.doesNotMatch(
-      offline.stdout + offline.stderr,
+    assertPrivateOutput(
+      offline,
       /stale-cache-read-attempted|synthetic-bwpm-secret-value|bwpm@example\.invalid|synthetic-bwpm-user/,
     );
+    assert.notEqual(offline.status, 0);
 
     const request = {
       jsonrpc: "2.0",
@@ -219,12 +214,12 @@ globalThis.fetch = async (url, options = {}) => {
       {
         encoding: "utf8",
         input: JSON.stringify(request) + "\n",
-        env: {
-          ...process.env,
-          AGENTSECRET_SERVER: server,
-          AGENTSECRET_OIDC_TOKEN: "synthetic-assertion",
-        },
+        env: environment,
       },
+    );
+    assertPrivateOutput(
+      mcp,
+      /synthetic-bwpm-secret-value|bwpm@example\.invalid|synthetic-bwpm-user/,
     );
     assert.equal(mcp.status, 0, mcp.stderr);
     assert.deepEqual(JSON.parse(mcp.stdout), {
@@ -243,9 +238,5 @@ globalThis.fetch = async (url, options = {}) => {
         ],
       },
     });
-    assert.doesNotMatch(
-      mcp.stdout + mcp.stderr,
-      /synthetic-bwpm-secret-value|bwpm@example\.invalid|synthetic-bwpm-user/,
-    );
   });
 }

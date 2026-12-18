@@ -11,12 +11,8 @@ function request({
   stored = true,
   actions = true,
 } = {}) {
-  const result = spawnSync(
-    process.execPath,
+  return runCli(
     [
-      "--import",
-      fixture.href,
-      cli,
       "request",
       "--alias",
       "TEST",
@@ -24,8 +20,16 @@ function request({
       "https://api.example.test/health",
       ...flags,
     ],
+    { mode, stored, actions },
+  );
+}
+
+function runCli(args, options) {
+  const result = spawnSync(
+    process.execPath,
+    ["--import", fixture.href, cli, ...args],
     {
-      env: { REQUEST_FIXTURE: JSON.stringify({ mode, stored, actions }) },
+      env: { REQUEST_FIXTURE: JSON.stringify(options) },
       encoding: "utf8",
       timeout: 10000,
       stdio: ["ignore", "pipe", "pipe", "pipe"],
@@ -63,6 +67,16 @@ test("request ignores ambient Actions and supplied tokens without --workload", (
     check(request({ flags: ["--status-only"], actions }), 204, local);
   }
   check(request({ flags: ["--status-only"], stored: false }), null, []);
+});
+
+test("secrets list cannot use ambient OIDC in place of a device session", () => {
+  for (const actions of [false, true]) {
+    const result = runCli(["secrets", "list"], { stored: false, actions });
+    assert.deepEqual(result.calls, []);
+    assert.equal(result.code, 1);
+    assert.equal(result.out, "");
+    assert.match(result.err, /Authenticate first/);
+  }
 });
 
 test("workload skips local state and mints a fresh assertion in preference to an ambient token", () => {

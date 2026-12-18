@@ -1,23 +1,17 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { assertPrivateOutput } from "./companion-device-fixture.mjs";
 
 const root = new URL("../", import.meta.url).pathname;
 
 test("LastPass hosted CLI and stdio MCP read only the exact cloud-authorized companion ref", async (t) => {
+  await mkdir(path.join(root, "tmp"), { recursive: true });
   const work = await mkdtemp(path.join(root, "tmp/lastpass-companion-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  const profileRoot = path.join(
-    homedir(),
-    ".local",
-    "share",
-    "agentsecret",
-    "lastpass",
-  );
+  const profileRoot = path.join(work, ".local/share/agentsecret/lastpass");
   await mkdir(profileRoot, { recursive: true, mode: 0o700 });
   const profileHome = await mkdtemp(path.join(profileRoot, "acceptance-"));
   await chmod(profileHome, 0o700);
@@ -34,9 +28,6 @@ test("LastPass hosted CLI and stdio MCP read only the exact cloud-authorized com
     connectionRevision,
     providerMode: "lastpass",
   };
-  const key = createHash("sha256")
-    .update(JSON.stringify(binding))
-    .digest("base64url");
   const itemId = "1234567890123456789";
   const reference = `${itemId}#/password`;
   const secretValue = "synthetic-lastpass-secret-value";
@@ -56,9 +47,11 @@ test("LastPass hosted CLI and stdio MCP read only the exact cloud-authorized com
     `import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
+import { installDeviceSession } from ${JSON.stringify(new URL("./companion-device-fixture.mjs", import.meta.url).href)};
 Object.defineProperty(process, 'platform', { value: 'darwin' });
 const storage = new Map();
 const binding = ${JSON.stringify(binding)};
+const checkDevice = await installDeviceSession(storage, binding);
 const key = createHash('sha256').update(JSON.stringify(binding)).digest('base64url');
 const record = ${JSON.stringify(providerRecord)};
 storage.set('AgentSecret-provider-v2:' + key, Buffer.from(JSON.stringify(record)).toString('base64url'));
@@ -88,9 +81,7 @@ child.execFileSync = (command, args, options = {}) => {
 syncBuiltinESMExports();
 globalThis.fetch = async (url, options = {}) => {
   const parsed = new URL(String(url));
-  if (parsed.pathname === '/oauth/token/oidc') {
-    return new Response(JSON.stringify({ access_token: 'as2.' + Buffer.from(${JSON.stringify(tenant)}).toString('base64url') + '.synthetic', expires_in: 900 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }
+  checkDevice(parsed, options.headers);
   if (parsed.pathname === '/mcp') {
     const request = JSON.parse(options.body);
     if (request.params.name === 'secrets_find') {
@@ -106,9 +97,8 @@ globalThis.fetch = async (url, options = {}) => {
 `,
   );
   const environment = {
-    ...process.env,
-    AGENTSECRET_SERVER: server,
-    AGENTSECRET_OIDC_TOKEN: "synthetic-assertion",
+    HOME: work,
+    AGENTSECRET_CONFIG_DIR: work,
   };
   const cli = spawnSync(
     process.execPath,
@@ -127,16 +117,16 @@ globalThis.fetch = async (url, options = {}) => {
     ],
     { encoding: "utf8", env: environment },
   );
+  assertPrivateOutput(
+    cli,
+    /synthetic-lastpass-secret-value|isolated@example\.invalid|synthetic-user/,
+  );
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(JSON.parse(cli.stdout), {
     status: "available",
     provider: "lastpass",
     reference,
   });
-  assert.doesNotMatch(
-    cli.stdout + cli.stderr,
-    /synthetic-lastpass-secret-value|isolated@example\.invalid|synthetic-user/,
-  );
 
   const request = {
     jsonrpc: "2.0",
@@ -163,6 +153,10 @@ globalThis.fetch = async (url, options = {}) => {
       env: environment,
     },
   );
+  assertPrivateOutput(
+    mcp,
+    /synthetic-lastpass-secret-value|isolated@example\.invalid|synthetic-user/,
+  );
   assert.equal(mcp.status, 0, mcp.stderr);
   assert.deepEqual(JSON.parse(mcp.stdout), {
     jsonrpc: "2.0",
@@ -180,8 +174,4 @@ globalThis.fetch = async (url, options = {}) => {
       ],
     },
   });
-  assert.doesNotMatch(
-    mcp.stdout + mcp.stderr,
-    /synthetic-lastpass-secret-value|isolated@example\.invalid|synthetic-user/,
-  );
 });
