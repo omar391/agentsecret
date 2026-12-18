@@ -253,11 +253,76 @@ test("the authority rejects replay even with fresh DPoP, and stores no assertion
   assert.equal(await f.exchange(token), 120);
   await f.deny(token, "assertion_replayed");
   await f.deny(token + "==", "invalid_assertion");
+  const stored = f.db
+    .prepare("SELECT value FROM records WHERE key LIKE 'session:%'")
+    .get().value;
+  assert.equal(JSON.parse(stored).workloadRuleMatched, true);
+  assert.equal(JSON.parse(stored).workloadIssuer, github);
   const records = JSON.stringify(f.db.prepare("SELECT * FROM records").all());
   assert.ok(
     !records.includes(canary) && !records.includes(token),
     "assertion persisted",
   );
+});
+
+const gitlabRule = {
+  issuer: gitlab,
+  subject: "project_path:org/project:ref_type:branch:ref:main",
+  ref: "main",
+  project_id: "300",
+  tenant: "default",
+  audience,
+  scopes: rule.scopes,
+  aliases: [],
+};
+const gitlabClaims = {
+  iss: gitlab,
+  sub: gitlabRule.subject,
+  ref: gitlabRule.ref,
+  project_id: gitlabRule.project_id,
+  ref_protected: "true",
+};
+
+test("GitLab requires a protected ref, subject and unambiguous project pin", async (t) => {
+  const f = fixture(t);
+  for (const change of [
+    { ref_protected: "false" },
+    { ref_protected: true },
+    { ref_protected: undefined },
+    { project_id: "301" },
+    { project_id: undefined },
+  ])
+    await f.deny(await f.sign({ ...gitlabClaims, ...change }), undefined, [
+      gitlabRule,
+    ]);
+  for (const change of [
+    { subject: undefined },
+    { project_id: undefined },
+    { projectId: "301" },
+  ])
+    await f.deny(await f.sign(gitlabClaims), undefined, [
+      { ...gitlabRule, ...change },
+    ]);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM records").get().n, 0);
+  await f.exchange(await f.sign(gitlabClaims), [
+    { ...gitlabRule, project_id: undefined, projectId: "300" },
+  ]);
+  const stored = f.db
+    .prepare("SELECT value FROM records WHERE key LIKE 'session:%'")
+    .get().value;
+  assert.ok(!stored.includes(canary));
+  assert.equal(JSON.parse(stored).workloadRuleMatched, true);
+  assert.equal(JSON.parse(stored).workloadIssuer, gitlab);
+});
+
+test("GitLab sessions are restricted to proxy scope alone", async (t) => {
+  const f = fixture(t);
+  for (const extra of ["secrets:read", "secrets:write"])
+    for (const scopes of [[extra], [...rule.scopes, extra]])
+      await f.deny(await f.sign(gitlabClaims), "invalid_workload_trust", [
+        { ...gitlabRule, scopes },
+      ]);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM records").get().n, 0);
 });
 
 test("JWKS retries a transient failure, caches by issuer, and expires after five minutes", async (t) => {
@@ -273,19 +338,7 @@ test("JWKS retries a transient failure, caches by issuer, and expires after five
   assert.equal(f.calls.length, 2);
   t.mock.timers.tick(1);
   await f.exchange(await f.sign());
-  const subject = "project_path:org/project:ref_type:branch:ref:main";
-  const gitlabRule = {
-    issuer: gitlab,
-    subject,
-    ref: "main",
-    tenant: "default",
-    audience,
-    scopes: rule.scopes,
-    aliases: [],
-  };
-  await f.exchange(await f.sign({ iss: gitlab, sub: subject, ref: "main" }), [
-    gitlabRule,
-  ]);
+  await f.exchange(await f.sign(gitlabClaims), [gitlabRule]);
   assert.deepEqual(f.calls, [
     ...Array(3).fill(github + "/.well-known/jwks"),
     gitlab + "/oauth/discovery/keys",

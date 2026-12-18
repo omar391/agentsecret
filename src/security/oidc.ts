@@ -28,6 +28,7 @@ interface Trust extends Record<string, unknown> {
   audience: string;
   tenant: string;
   ref: string;
+  projectId?: string;
   repositoryId?: string;
   repositoryOwnerId?: string;
   jobWorkflowRef?: string;
@@ -97,16 +98,21 @@ function matches(rule: Trust, claims: JWTPayload, audience: string): boolean {
     (rule.subject !== undefined && rule.subject !== claims.sub)
   )
     return false;
-  if (rule.issuer === gitlab) return !!rule.subject;
+  if (rule.issuer === gitlab) {
+    if (!rule.subject || claims.ref_protected !== "true") return false;
+  } else if (rule.issuer !== github) return false;
 
-  // Accept existing camelCase configuration and literal GitHub claim names.
+  // Accept existing camelCase configuration and literal claim names.
   // Conflicting pins must never silently take precedence over one another.
-  const pins = [
-    ["repositoryOwnerId", "repository_owner_id"],
-    ["repositoryId", "repository_id"],
-    ["jobWorkflowRef", "job_workflow_ref"],
-    ["jobWorkflowSha", "job_workflow_sha"],
-  ] as const;
+  const pins =
+    rule.issuer === gitlab
+      ? [["projectId", "project_id"]]
+      : [
+          ["repositoryOwnerId", "repository_owner_id"],
+          ["repositoryId", "repository_id"],
+          ["jobWorkflowRef", "job_workflow_ref"],
+          ["jobWorkflowSha", "job_workflow_sha"],
+        ];
   for (const [key, claim] of pins) {
     const value = claims[claim];
     if (
@@ -118,6 +124,7 @@ function matches(rule: Trust, claims: JWTPayload, audience: string): boolean {
     )
       return false;
   }
+  if (rule.issuer === gitlab) return true;
   const event = claims.event_name;
   if (event !== "push" && event !== "workflow_dispatch") return false;
   return (
@@ -200,12 +207,8 @@ export async function federate(
     !Array.isArray(rule.aliases) ||
     rule.aliases.some((alias) => typeof alias !== "string") ||
     !Array.isArray(rule.scopes) ||
-    (issuer === github
-      ? rule.scopes.length !== 1 || rule.scopes[0] !== "secrets:proxy"
-      : rule.scopes.some(
-          (scope) =>
-            !["secrets:proxy", "secrets:read", "secrets:write"].includes(scope),
-        ))
+    rule.scopes.length !== 1 ||
+    rule.scopes[0] !== "secrets:proxy"
   )
     throw new HttpError(503, "invalid_workload_trust");
   const ttl = Math.min(900, Math.max(60, rule.maxTtlSeconds || 900));
@@ -218,7 +221,7 @@ export async function federate(
         issuer,
         rule.subject,
         rule.ref,
-        issuer === github ? payload.repository_id : rule.repositoryId || "",
+        issuer === github ? payload.repository_id : payload.project_id,
       ]),
     ),
     scopes: rule.scopes,
@@ -231,6 +234,7 @@ export async function federate(
   const token = reference("as2", tenant);
   await authority(env, tenant, {
     op: "federate",
+    matchedWorkloadIssuer: rule.issuer,
     session,
     proof,
     assertionHash: await hash(issuer + ":" + assertion),

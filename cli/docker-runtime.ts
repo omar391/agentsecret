@@ -578,17 +578,18 @@ export function verifySecretAudit(
 ): void {
   const parsed = parseAuditJson(stdout);
   // Empty values under arbitrary keys can themselves carry credentials.
-  const empty = Array.isArray(parsed)
-    ? parsed.length === 0
-    : typeof parsed === "object" &&
-      parsed !== null &&
-      Object.entries(parsed).every(([key, value]) =>
-        key === "env_only_count"
-          ? value === 0
-          : ["secrets", "custom_secrets", "shadowed_services"].includes(key) &&
-            Array.isArray(value) &&
-            value.length === 0,
-      );
+  const empty =
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Object.keys(parsed).length === 4 &&
+    Object.entries(parsed).every(([key, value]) =>
+      key === "env_only_count"
+        ? value === 0
+        : ["secrets", "custom_secrets", "shadowed_services"].includes(key) &&
+          Array.isArray(value) &&
+          value.length === 0,
+    );
   if (!empty)
     throw new RunSpecLikeError("unapproved_credential_mapping:" + stage);
 }

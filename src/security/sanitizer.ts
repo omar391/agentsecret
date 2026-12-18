@@ -93,6 +93,23 @@ export function calculateShannonEntropy(str: string): number {
 
 function generateSecretVariations(secret: string): string[] {
   const variations = new Set<string>();
+  function addBase64(bytes: Buffer) {
+    const full = bytes.toString("base64");
+    variations.add(full);
+    variations.add(full.replace(/=+$/, ""));
+    variations.add(bytes.toString("base64url"));
+    variations.add(full.replace(/\+/g, "-").replace(/\//g, "_"));
+    // A surrounding blob can change the two boundary sextets. Keep only
+    // sextets made entirely of secret bits at each possible byte offset.
+    for (let pad = 0; pad < 3; pad++) {
+      const padded = Buffer.concat([Buffer.alloc(pad), bytes]);
+      const start = Math.ceil((pad * 8) / 6);
+      const end = Math.floor((padded.length * 8) / 6);
+      if (end <= start) continue;
+      for (const encoding of ["base64", "base64url"] as const)
+        variations.add(padded.toString(encoding).slice(start, end));
+    }
+  }
   for (const value of new Set([secret, secret.trim()])) {
     if (!value) continue;
     variations.add(value);
@@ -113,18 +130,17 @@ function generateSecretVariations(secret: string): string[] {
         encoded.replace(/%[A-Fa-f0-9]{2}/g, (v) => v.toUpperCase()),
       );
     }
-    const encodings = [bytes.toString("base64")];
+    addBase64(bytes);
     // Preserve browser btoa's single-byte form as well as UTF-8.
     if (/[\x80-\xff]/.test(value) && !/[^\x00-\xff]/.test(value))
-      encodings.push(btoa(value));
-    for (const base64 of encodings) {
-      for (const encoded of [
-        base64,
-        base64.replace(/\+/g, "-").replace(/\//g, "_"),
-      ]) {
-        variations.add(encoded);
-        variations.add(encoded.replace(/=+$/, ""));
-      }
+      addBase64(Buffer.from(value, "latin1"));
+    const bearer = "Bearer " + value;
+    variations.add(bearer);
+    addBase64(Buffer.from(bearer));
+    for (const pair of [":" + value, value + ":"]) {
+      const basic = "Basic " + Buffer.from(pair).toString("base64");
+      variations.add(basic);
+      addBase64(Buffer.from(basic));
     }
   }
   return [...variations];

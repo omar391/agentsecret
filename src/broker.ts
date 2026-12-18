@@ -462,12 +462,17 @@ export async function executeCapability(
   return sendAuthorizedProxy(params, authorized, authorized.principal, env);
 }
 
-function persistIntent(env: Env, principal: Principal, event: unknown) {
-  return authority<boolean>(env, principal.tenant, {
-    op: "record_audit",
-    id: random(12),
-    event,
-  });
+async function persistAudit(env: Env, principal: Principal, event: unknown) {
+  try {
+    const recorded = await authority<boolean>(env, principal.tenant, {
+      op: "record_audit",
+      id: random(12),
+      event,
+    });
+    if (recorded !== true) throw new Error();
+  } catch {
+    throw new HttpError(503, "audit_unavailable");
+  }
 }
 
 function rejectAgentPlaceholder(body: unknown) {
@@ -568,17 +573,10 @@ export async function sendAuthorizedProxy(
     method,
     host: url.host,
   };
-  try {
-    // Only the authority can acknowledge the intent in its authorization
-    // transaction. Without that receipt, persist it before contacting the vault.
-    if (
-      authorized.intentRecorded !== true &&
-      (await persistIntent(env, principal, intent)) !== true
-    )
-      throw new Error();
-  } catch {
-    throw new HttpError(503, "audit_unavailable");
-  }
+  // Without an intent receipt from the authorization transaction, persist
+  // the intent before contacting the vault.
+  if (authorized.intentRecorded !== true)
+    await persistAudit(env, principal, intent);
   const secret = await resolveSecret(
     principal.tenant,
     authorized.policy,
@@ -649,14 +647,21 @@ export async function sendAuthorizedProxy(
     if (beforeSend && error instanceof HttpError) throw error;
     throw new HttpError(502, "upstream_unavailable");
   }
-  auditOutcome?.({
+  const outcome = {
     event: "proxy_outcome",
     at: new Date().toISOString(),
     alias: params.secret_alias,
     method,
     host: url.host,
     status: response.status,
-  });
+  };
+  try {
+    if (auditOutcome) auditOutcome(outcome);
+    else await persistAudit(env, principal, outcome);
+  } catch (error) {
+    await response.body?.cancel().catch(() => {});
+    throw error;
+  }
   const type = response.headers.get("content-type") || "";
   const mediaType = type.split(";", 1)[0].trim().toLowerCase();
   const charsetFields = type

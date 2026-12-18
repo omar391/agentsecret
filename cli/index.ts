@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import path, { join } from "node:path";
 import { exportJWK } from "jose";
 import { signProof } from "../protocol/dpop";
+import { CONNECTOR_REVIEW_PATH } from "../src/security/connector";
 import {
   hash,
   hasUnsafeConnectReferenceCharacter,
@@ -24,6 +25,7 @@ import {
   isWellFormedUnicode,
   parseConnectReference,
   random,
+  readText,
   referenceTenant,
 } from "../src/security/primitives";
 import { SECRET_BODY_PLACEHOLDER } from "../src/constants";
@@ -1886,6 +1888,23 @@ async function brokerProxyWithCapability(value: unknown) {
     throw new Error("Request exceeds size limit.");
   const session = await credentials();
   const issued = await broker("/api/agent/proxy-capabilities", value, session);
+  if (!statusOnly && issued.status === 403 && !issued.redirected) {
+    let approval;
+    try {
+      approval = JSON.parse(await readText(issued, 4096, true));
+    } catch {
+      // Untrusted error text must never reach stderr.
+    }
+    const url = approval?.approval_url;
+    const prefix = session.server + CONNECTOR_REVIEW_PATH + "?id=";
+    if (
+      approval?.error === "approval_required" &&
+      typeof url === "string" &&
+      url.startsWith(prefix) &&
+      /^[A-Za-z0-9_-]{1,128}$/.test(url.slice(prefix.length))
+    )
+      throw new Error("Approval required: " + url);
+  }
   if (!issued.ok) return issued;
 
   let response: unknown;

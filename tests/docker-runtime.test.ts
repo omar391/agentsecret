@@ -294,6 +294,9 @@ test("run spec rejects host paths outside the declared host root", () => {
   );
 });
 
+const emptySecrets =
+  '{"secrets":[],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}';
+
 test("credential audit accepts only empty mappings", () => {
   assert.equal(isCredentialEmpty([]), true);
   assert.equal(isCredentialEmpty({ secrets: [] }), true);
@@ -314,17 +317,23 @@ test("credential audit accepts only empty mappings", () => {
   );
   assert.equal(isCredentialEmpty({ enabled: false }), true);
   assert.equal(isCredentialEmpty({ enabled: true }), false);
-  assert.doesNotThrow(() => verifySecretAudit("[]", "global"));
-  assert.throws(
-    () => verifySecretAudit('[{"name":"ghp"}]', "global"),
-    /unapproved_credential_mapping:global/,
-  );
-  assert.doesNotThrow(() =>
-    verifySecretAudit(
-      '{"secrets":[],"custom_secrets":[],"shadowed_services":[],"env_only_count":0}',
-      "sandbox",
-    ),
-  );
+  assert.doesNotThrow(() => verifySecretAudit(emptySecrets, "sandbox"));
+  const valid = JSON.parse(emptySecrets);
+  for (const invalid of [
+    [],
+    {},
+    [{ name: "ghp" }],
+    { ...valid, extra: [] },
+    ...Object.keys(valid).map((key) => ({ ...valid, [key]: undefined })),
+    ...Object.keys(valid).map((key) => ({
+      ...valid,
+      [key]: key === "env_only_count" ? 1 : ["x"],
+    })),
+  ])
+    assert.throws(
+      () => verifySecretAudit(JSON.stringify(invalid), "global"),
+      /unapproved_credential_mapping:global/,
+    );
 });
 
 test("cancellation still runs bounded sandbox cleanup with an independent signal", async () => {
@@ -347,7 +356,6 @@ test("cancellation still runs bounded sandbox cleanup with an independent signal
     remove: ["rm"],
     staged_files: [],
   };
-  const emptySecrets = JSON.stringify([]);
   const receipt = await executeSbxPlan(plan, "sbx", {
     hostRoot,
     signal: controller.signal,
@@ -415,7 +423,6 @@ test("real policy verifier refuses an audit without a global default-deny", asyn
     remove: ["rm", "--force", "agentsecret-run-test"],
     staged_files: [],
   };
-  const emptySecrets = JSON.stringify([]);
   let executed = false;
   let removed = false;
   const receipt = await executeSbxPlan(plan, "sbx", {
@@ -463,7 +470,6 @@ test("injected policy verifier receives the retained audit evidence", async () =
     remove: ["rm"],
     staged_files: [],
   };
-  const emptySecrets = JSON.stringify([]);
   const seen: unknown[] = [];
   const receipt = await executeSbxPlan(plan, "sbx", {
     hostRoot,
@@ -546,7 +552,7 @@ test("only verified audit flags reach receipts, including after cleanup", async 
       hostRoot,
       runArgv: async (argv) => {
         let stdout = "";
-        if (argv.includes("secret")) stdout = '{"secrets":[]}';
+        if (argv.includes("secret")) stdout = emptySecrets;
         else if (argv.includes("ls"))
           stdout =
             ++policies === 3
@@ -594,11 +600,20 @@ test("malformed and canary-bearing audits deny execution without echo", async (t
   const cases = [
     { index: 0, stdout: "{" },
     { index: 0, stdout: canary },
-    { index: 0, stdout: JSON.stringify({ [canary]: [] }) },
+    {
+      index: 0,
+      stdout: JSON.stringify({ ...JSON.parse(emptySecrets), [canary]: [] }),
+    },
     { index: 0, stdout: '{"secrets":["' + canary + '"],"secrets":[]}' },
-    { index: 1, stdout: JSON.stringify({ secrets: [canary] }) },
-    { index: 1, stdout: "[]", error: canary },
-    { index: 1, stdout: "[]", stderr: canary },
+    {
+      index: 1,
+      stdout: JSON.stringify({
+        ...JSON.parse(emptySecrets),
+        secrets: [canary],
+      }),
+    },
+    { index: 1, stdout: emptySecrets, error: canary },
+    { index: 1, stdout: emptySecrets, stderr: canary },
     { index: 2, stdout: dirtyPolicy("name") },
     { index: 2, stdout: dirtyPolicy("resource_type") },
     { index: 3, stdout: "{" + canary },
@@ -634,7 +649,7 @@ test("malformed and canary-bearing audits deny execution without echo", async (t
           if (audits++ === index) return { ...ok, ...failure };
           return {
             ...ok,
-            stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+            stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
           };
         },
       },
@@ -670,7 +685,7 @@ test("policy rejection never serializes rule details from verifier errors", asyn
       return {
         exitCode: 0,
         signal: null,
-        stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+        stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
       };
     },
   });
@@ -692,7 +707,6 @@ test("a complete-looking JSON prefix is discarded when capture overflows", async
 
 test("optional restart probe re-runs the same argv after a stop between execute and cleanup", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "agentsecret-restart-test-"));
-  const emptySecrets = JSON.stringify([]);
   const calls: string[] = [];
   const receipt = await executeSbxPlan(lifecyclePlan(scratch), "sbx", {
     hostRoot,
@@ -724,7 +738,6 @@ test("optional restart probe re-runs the same argv after a stop between execute 
 
 test("restart probe failure marks the receipt failed while cleanup still runs", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "agentsecret-restart-fail-"));
-  const emptySecrets = JSON.stringify([]);
   let removed = false;
   const receipt = await executeSbxPlan(lifecyclePlan(scratch), "sbx", {
     hostRoot,
@@ -764,7 +777,7 @@ test("immediate destination EPIPE becomes a failed receipt while cleanup still r
         return {
           exitCode: 0,
           signal: null,
-          stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+          stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
         };
       }
       if (command === "exec") {
@@ -806,7 +819,7 @@ test(
           return {
             exitCode: 0,
             signal: null,
-            stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+            stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
           };
         }
         if (command === "exec") {
@@ -863,7 +876,7 @@ test(
           return {
             exitCode: 0,
             signal: null,
-            stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+            stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
           };
         }
         if (command === "exec") {
@@ -1122,7 +1135,7 @@ test("teardown failure prevents a completed receipt", async () => {
         return {
           exitCode: 0,
           signal: null,
-          stdout: argv.includes("secret") ? "[]" : cleanPolicy,
+          stdout: argv.includes("secret") ? emptySecrets : cleanPolicy,
         };
       }
       if (command === "rm") {
@@ -1434,7 +1447,7 @@ test("runtime replacement between stages stops all later sbx launches", async ()
           launches += 1;
           chmodSync(pinned.path, 0o700);
           writeFileSync(pinned.path, "replaced between stages");
-          return { exitCode: 0, signal: null, stdout: "[]" };
+          return { exitCode: 0, signal: null, stdout: emptySecrets };
         },
       },
       pinned.sha256,

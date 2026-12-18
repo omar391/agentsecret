@@ -118,7 +118,9 @@ function fixture(t, policy = read) {
           if (command.op !== "record_audit") throw new Error();
           audits.push(command.event);
           const value = await f.persist();
-          order.push("audit");
+          order.push(
+            command.event.event === "proxy_outcome" ? "outcome" : "audit",
+          );
           return { ok: true, value };
         },
       }),
@@ -449,14 +451,29 @@ for (const via of ["execute", "capability", "connector"]) {
         f.order,
         via === "connector"
           ? ["audit", "recheck", "dispatch", "outcome"]
-          : ["audit", "dispatch"],
+          : ["audit", "dispatch", "outcome"],
       );
-      assert.equal(f.audits.length, via === "connector" ? 5 : 4);
+      assert.equal(f.audits.length, 5);
       assert.equal(JSON.stringify(f.audits).includes("private"), false);
       assert.equal(f.audits[3].event, "proxy_intent");
-      if (via === "connector") {
-        assert.equal(f.audits[4].event, "proxy_outcome");
-        assert.equal(f.audits[4].status, 200);
+      assert.equal(f.audits[4].event, "proxy_outcome");
+      assert.equal(f.audits[4].status, 200);
+      if (via !== "connector") {
+        f.policy = { ...read, response_fields: ["ok"] };
+        f.respond = () =>
+          Response.json({ ok: true, hidden: fresh }, { status: 422 });
+        for (const failure of [false, undefined, new Error(canary)]) {
+          f.persist = async () => {
+            if (f.audits.at(-1).event === "proxy_intent") return true;
+            if (failure instanceof Error) throw failure;
+            return failure;
+          };
+          assert.deepEqual(await f.call({}, via), {
+            error: "audit_unavailable",
+          });
+          assert.equal(f.audits.at(-1).status, 422);
+        }
+        assert.equal(f.requests, 4);
       }
     },
   );

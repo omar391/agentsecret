@@ -96,6 +96,7 @@ type ProxySession = Session & {
   proxyClientId?: string;
   policyRevisions?: Record<string, string>;
   workloadRuleMatched?: boolean;
+  workloadIssuer?: string;
 };
 
 // A transaction result, never an authorization. Throwing inside the
@@ -1770,14 +1771,21 @@ export class AuthorityKernel {
         if (this.get(key)) throw new HttpError(401, "assertion_replayed");
         this.put(key, true, Number(c.assertionExp));
         session.epoch = this.epoch();
-        // Only the verified OIDC rule exchange enters this operation.
-        // Neither agentId nor the request principal confers an exemption.
+        // Only the verifier supplies this after matching every issuer pin.
+        // Never inherit an exemption from the input session or principal.
+        const issuer = c.matchedWorkloadIssuer;
+        const matched =
+          (issuer === "https://token.actions.githubusercontent.com" ||
+            issuer === "https://gitlab.com") &&
+          session.scopes.length === 1 &&
+          session.scopes[0] === "secrets:proxy";
         this.put(
           "session:" + String(c.tokenHash),
           {
             ...session,
             policyRevisions: this.policyRevisions(session.aliases || []),
-            workloadRuleMatched: true,
+            workloadRuleMatched: matched,
+            workloadIssuer: matched ? issuer : undefined,
           } satisfies ProxySession,
           session.exp,
         );
@@ -3747,7 +3755,13 @@ export class AuthorityKernel {
         (session.policyRevisions && session.policyRevisions[alias] !== revision)
       )
         throw new HttpError(403, "grant_policy_changed");
-      if (action !== "prepare" && session.workloadRuleMatched === true) return;
+      // Legacy sessions carried the flag even for unpinned GitLab rules.
+      if (
+        action !== "prepare" &&
+        session.workloadRuleMatched === true &&
+        session.workloadIssuer
+      )
+        return;
       grantId = session.proxyGrantId;
       if (!grantId) {
         if (!create) throw new HttpError(403, "approval_required");

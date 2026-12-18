@@ -3699,9 +3699,18 @@ test("workload approval exemption comes only from the stored rule match", async 
   assert.equal(denied.ok, false);
   assert.equal(denied.code, "approval_required");
   assert.equal(f.sends(), 0);
+  // A legacy exchange stored the boolean even for unpinned GitLab rules.
+  f.db
+    .prepare(
+      "UPDATE records SET value = json_set(value, '$.workloadRuleMatched', json('true')) WHERE key = ?",
+    )
+    .run("session:" + agent.digest);
+  assert.equal((await agent.direct()).data.error, "approval_required");
+  assert.equal(f.sends(), 0);
   const workload = await f.login();
   const exchange = (await f.dispatch({
     op: "federate",
+    matchedWorkloadIssuer: "https://gitlab.com",
     session: {
       tenant: "default",
       purpose: "agent",
@@ -3709,7 +3718,7 @@ test("workload approval exemption comes only from the stored rule match", async 
       jkt: session.jkt,
       agentId: "workload",
       aliases: [f.policy.alias],
-      scopes: ["secrets:proxy", "secrets:read"],
+      scopes: ["secrets:proxy"],
       exp: session.exp,
     },
     tokenHash: workload.digest,
@@ -3725,8 +3734,7 @@ test("workload approval exemption comes only from the stored rule match", async 
   assert.equal(f.sends(), 2);
   assert.equal(f.count("connector-review"), 1);
   const local = await workload.tool();
-  assert.equal(local.status, "approval_required");
-  assert.equal(Object.hasOwn(local, "argv"), false);
+  assert.equal(local, "insufficient_scope");
   f.clean(
     f.db.prepare("SELECT value FROM records WHERE key LIKE 'audit:%'").all(),
   );
