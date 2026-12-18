@@ -7,7 +7,6 @@ import type {
 } from "../types";
 import { SECRET_BODY_PLACEHOLDER } from "../constants";
 import { authenticate } from "../security/auth";
-import { validateRequestPolicy } from "../security/policy";
 import {
   hash,
   HttpError,
@@ -16,7 +15,7 @@ import {
   json,
   random,
 } from "../security/primitives";
-import { authority } from "../state/authority-kernel";
+import { ApprovalRequired, authority } from "../state/authority-kernel";
 import { execute, normalize } from "../broker";
 import { tools } from "./tools";
 import { decryptConfig, type Envelope } from "../vaults/encryption";
@@ -129,7 +128,9 @@ export async function mcp(
     );
   const params = message.params || {};
   const proxy =
-    message.method === "tools/call" && params.name === "proxy_http_request";
+    message.method === "tools/call" &&
+    (params.name === "proxy_http_request" ||
+      params.name === "prepare_local_execution");
   const bodyBoundDelete =
     message.method === "tools/call" && params.name === "secrets_delete";
   const digest = await hash(text);
@@ -930,17 +931,16 @@ export async function mcp(
           if (!hasOnlyArgumentKeys(args, ["secret_alias", "url"]))
             throw new HttpError(400, "invalid_tool_arguments");
           const normalized = normalize({ ...(args as object), method: "GET" });
-          const policies = await authority<SecretPolicy[]>(
-            env,
-            principal.tenant,
-            { op: "policies", principal },
-          );
-          const policy = policies.find(
-            (candidate) => candidate.alias === normalized.secret_alias,
-          );
-          if (!policy) throw new HttpError(403, "alias_forbidden");
-          if (!validateRequestPolicy(policy, normalized.url, "GET").isValid)
-            throw new HttpError(403, "policy_denied");
+          const approved = await authority<boolean>(env, principal.tenant, {
+            op: "prepare_local_execution",
+            principal,
+            proof,
+            requestHash: digest,
+            alias: normalized.secret_alias,
+            url: normalized.url,
+            method: "GET",
+          });
+          if (approved !== true) throw new HttpError(403, "approval_required");
           value = {
             execution: "local",
             program: "agentsecret",
@@ -962,6 +962,12 @@ export async function mcp(
           });
         result = { content: [{ type: "text", text: JSON.stringify(value) }] };
       } catch (error) {
+        if (error instanceof ApprovalRequired) {
+          result = {
+            content: [{ type: "text", text: JSON.stringify(error.pending) }],
+          };
+          break;
+        }
         if (
           principal.connectorGrantId &&
           params.name === "proxy_http_request" &&

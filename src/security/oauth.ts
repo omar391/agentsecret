@@ -608,7 +608,7 @@ export async function connectorReview(
     });
   const form =
     approval.status === "pending"
-      ? `<p>Approval applies to this alias for the current policy revision. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
+      ? `<p>Approval applies to this alias for the current policy revision. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}. Path rules (! excludes): ${escape(policy.pathPatterns?.join(", ") || "all paths")}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
       : `<p>This connector request was ${approval.status}.</p>`;
   return html(
     `<h1>Review connector request</h1><ul><li>Client <strong>${escape(clientName)}</strong></li>${unverifiedClient ? `<li>Unverified client. Client ID: ${escape(unverifiedClient.id)}. Callback origin: ${escape(unverifiedClient.callbackOrigin)}</li>` : ""}<li>Alias <strong>${escape(approval.alias)}</strong></li><li>Destination <strong>${escape(approval.origin)}</strong></li><li>Method <strong>${escape(approval.method)}</strong></li><li>Credential sink <strong>${escape(credentialSink(policy, true))}</strong></li></ul>${form}`,
