@@ -3451,8 +3451,17 @@ async function approvalFixture(t: TestContext) {
       const text = data.result.content[0].text;
       return data.result.isError ? text : JSON.parse(text);
     };
+    const get = async (path: string) => {
+      const proof = await signProof(pair, "GET", f.origin + path, token);
+      const result = await f.request(path, {
+        headers: { Authorization: "DPoP " + token, DPoP: proof },
+      });
+      return { status: result.status, data: await result.json() };
+    };
     return {
       digest: await hash(token),
+      get,
+      post,
       direct: () => post("/proxy"),
       issue: () => post(issuePath),
       logout: () => post("/api/agent/logout"),
@@ -3567,6 +3576,42 @@ test("DPoP first use shares one review across CLI, direct proxy and MCP local pr
   f.clean(
     f.db.prepare("SELECT value FROM records WHERE key LIKE 'audit:%'").all(),
   );
+});
+
+test("signed-in agent reports status, lists only granted aliases, and refuses off-list hosts and missing aliases", async (t) => {
+  const f = await approvalFixture(t);
+  const agent = await f.login();
+  const status = await agent.get("/api/agent/status");
+  assert.equal(status.status, 200);
+  assert.deepEqual(Object.keys(status.data).sort(), ["expiresAt", "status"]);
+  assert.equal(status.data.status, "authenticated");
+  const response = await agent.post("/mcp", {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "list_available_secrets", arguments: {} },
+  });
+  assert.equal(response.status, 200);
+  const listed = JSON.parse(response.data.result.content[0].text);
+  const aliases = listed.available_secrets.map(
+    (entry: { alias: string }) => entry.alias,
+  );
+  assert.ok(aliases.includes("TEST_ALIAS"));
+  assert.ok(!aliases.includes("CLOUDFLARE_API"));
+  const offList = await agent.tool(undefined, {
+    url: "https://8.8.4.4/allowed",
+  });
+  assert.notEqual(offList.status, "ready");
+  assert.equal(
+    typeof offList === "string" || offList.status === "approval_required",
+    true,
+  );
+  const missing = await agent.tool(undefined, {
+    secret_alias: "CLOUDFLARE_API",
+  });
+  assert.notEqual(missing.status, "ready");
+  assert.equal(f.sends(), 0);
+  assert.equal((await f.request("/api/agent/status")).status, 401);
 });
 
 test("DPoP first use blocks stale grants and capabilities and deduplicates reconsent", async (t) => {
