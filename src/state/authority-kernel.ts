@@ -3901,7 +3901,12 @@ export class AuthorityKernel {
         const phase = String(c.phase || "");
         // An interrupted new-value write must still release its lock and record its outcome as
         // unknown when the login was revoked (or lapsed) mid-write, so abort needs no live login.
-        if (phase === "abort") return this.abortConfiguredAlias(p, c);
+        if (phase === "abort")
+          return this.abortConfiguredAlias(
+            p,
+            String(c.alias || ""),
+            String(c.operationId || ""),
+          );
         if (this.get("account:deleting"))
           throw new HttpError(410, "account_deleted");
         const { grantId, family, session } = this.configureLogin(p);
@@ -4355,7 +4360,11 @@ export class AuthorityKernel {
       .exec<{
         key: string;
         value: string;
-      }>("SELECT key, value FROM records WHERE (key LIKE 'session:%' OR key LIKE 'device-grant:%' OR key LIKE 'connector-grant:%') AND (expires IS NULL OR expires > ?) AND instr(value, ?) > 0", at, JSON.stringify(alias))
+      }>(
+        "SELECT key, value FROM records WHERE (key LIKE 'session:%' OR key LIKE 'device-grant:%' OR key LIKE 'connector-grant:%') AND (expires IS NULL OR expires > ?) AND instr(value, ?) > 0",
+        at,
+        JSON.stringify(alias),
+      )
       .toArray();
     for (const { key, value } of rows) {
       if (key === "device-grant:" + grantId) continue;
@@ -4423,13 +4432,16 @@ export class AuthorityKernel {
    * calling token's stored session, live or not, so a login revoked mid-write still frees the
    * per-connection lock and leaves the write recorded as outcome unknown.
    */
-  private abortConfiguredAlias(p: Principal, c: Command) {
-    const alias = String(c.alias || "");
+  private abortConfiguredAlias(
+    p: Principal,
+    alias: string,
+    operationIdInput: string,
+  ) {
     if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
       throw new HttpError(400, "invalid_policy");
     const pendingKey = "configure-pending:" + alias;
     const pending = this.getStored<ConfigurePending>(pendingKey);
-    const operationId = String(c.operationId || "");
+    const operationId = operationIdInput;
     const caller =
       p && !p.bootstrap && typeof p.hash === "string"
         ? this.getStored<Session>("session:" + p.hash)
