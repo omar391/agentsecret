@@ -99,6 +99,31 @@ export interface SecretPolicy {
   /** Explicit owner grant for CLI/MCP vault writes; omitted means read-only. */
   secretWrite?: { create?: boolean; update?: boolean; delete?: boolean };
   cliConfig?: { envVarName?: string };
+  /**
+   * Owner opt-in for workload credential release (`secrets:release`). Absent means the alias can
+   * only be proxied; a release-only workload cannot use it and a proxy workload cannot release it.
+   */
+  release?: ReleasePolicy;
+  /** Set when a `secrets:configure` CLI login created this alias; cleared by a dashboard edit. */
+  createdVia?: ConfiguredBy;
+}
+/** How a credential is released to a trusted CI workload. */
+export interface ReleasePolicy {
+  kind: "static" | "cloudflare-mint";
+  /** 60..900 seconds. */
+  maxTtlSeconds: number;
+  /** Required for cloudflare-mint: the child token's account and policy. */
+  mint?: {
+    accountId: string;
+    permissionGroups: string[];
+    resources: Record<string, string>;
+  };
+}
+/** Provenance of an alias or vault connection made by a configure CLI login. */
+export interface ConfiguredBy {
+  kind: "cli_login";
+  grantId: string;
+  at: number;
 }
 export interface Session {
   tenant: string;
@@ -157,6 +182,8 @@ export interface Grant {
   connectorPolicyRevisions?: Record<string, string>;
   externalClient?: ExternalClientBinding;
   lastPoll?: number;
+  /** Owner-set limits for a `secrets:configure` CLI login, captured at approval. */
+  configure?: import("./security/configure").ConfigureGrant;
 }
 export interface ProxyRequestParams {
   secret_alias: string;
@@ -224,4 +251,6 @@ export interface VaultConnection {
   revision: number;
   createdAt: number;
   updatedAt: number;
+  /** Set when a `secrets:configure` CLI login linked this vault. */
+  createdVia?: ConfiguredBy;
 }

@@ -171,11 +171,23 @@ export async function federate(
     throw new HttpError(401, "invalid_assertion");
   }
   const audience = env.PUBLIC_ORIGIN || new URL(request.url).origin;
+  // A release exchange (`scope: "secrets:release"`) considers release rules only, and any other
+  // exchange never matches one: a release rule cannot proxy and a proxy rule cannot release.
+  const wantsRelease = input.scope === "secrets:release";
+  rules = rules.filter(
+    (rule) =>
+      (Array.isArray(rule?.scopes) &&
+        rule.scopes.length === 1 &&
+        rule.scopes[0] === "secrets:release") === wantsRelease,
+  );
   if (
     (issuer !== github && issuer !== gitlab) ||
     !rules.some((rule) => rule?.issuer === issuer && rule.audience === audience)
   )
-    throw new HttpError(403, "ambiguous_workload_trust");
+    throw new HttpError(
+      403,
+      wantsRelease ? "release_trust_not_configured" : "ambiguous_workload_trust",
+    );
 
   let payload: JWTPayload;
   try {
@@ -208,7 +220,7 @@ export async function federate(
     rule.aliases.some((alias) => typeof alias !== "string") ||
     !Array.isArray(rule.scopes) ||
     rule.scopes.length !== 1 ||
-    rule.scopes[0] !== "secrets:proxy"
+    (rule.scopes[0] !== "secrets:proxy" && rule.scopes[0] !== "secrets:release")
   )
     throw new HttpError(503, "invalid_workload_trust");
   const ttl = Math.min(900, Math.max(60, rule.maxTtlSeconds || 900));

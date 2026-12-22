@@ -14,6 +14,7 @@ export const DEVICE_GRANT_IDLE_TTL = 14 * 86400;
 /** Access tokens issued to a family last at most this long. */
 export const DEVICE_ACCESS_TTL = 3600;
 export const DEVICE_REFRESH_PREFIX = "dr2";
+import type { ConfigureGrant } from "./configure";
 
 export interface DeviceGrant {
   clientId: string;
@@ -45,6 +46,13 @@ export interface DeviceGrant {
   rotationCount: number;
   /** Idle deadline: moves to now + DEVICE_GRANT_IDLE_TTL on each refresh. */
   exp: number;
+  /**
+   * Owner-set limits of a `secrets:configure` login, frozen at approval. Present only when the
+   * owner ticked the configure grant; the CLI can never widen them.
+   */
+  configure?: ConfigureGrant;
+  /** What this login created through `secrets:configure`, newest last (bounded). */
+  created?: Array<{ kind: "alias" | "vault_connection"; name: string; at: number }>;
 }
 
 /** Stored under `device-refresh:<hash>` for each refresh token a family has issued. */

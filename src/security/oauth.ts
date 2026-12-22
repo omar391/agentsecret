@@ -26,6 +26,7 @@ import {
   DEVICE_GRANT_IDLE_TTL,
   DEVICE_REFRESH_PREFIX,
 } from "./device-grants";
+import { CONFIGURE_SCOPE, parseConfigureForm } from "./configure";
 import {
   externalClientName,
   externalRedirectMatches,
@@ -61,6 +62,24 @@ function credentialSink(policy: SecretPolicy, connector = false): string {
   if (policy.injectionType === "body_placeholder")
     return "one {{AGENTSECRET_SECRET}} request-body placeholder";
   return policy.injectionType;
+}
+
+/**
+ * The explicit, default-off configure grant on a CLI approval page. The owner ticks it and sets
+ * the exact destination hosts and the existing vault items the login may bind in the same form.
+ */
+function configureFieldset(
+  connections: Array<{ id: string; alias: string; provider: string }> = [],
+): string {
+  const list = connections.length
+    ? connections
+        .map(
+          (connection) =>
+            `${escape(connection.alias)} (${escape(connection.provider)}, id ${escape(connection.id)})`,
+        )
+        .join("; ")
+    : "none";
+  return `<fieldset><legend>Configure from this CLI (off unless ticked)</legend><p>Lets this CLI login create new aliases and link new vaults while the login lasts. It can never edit, widen or delete an existing alias, vault link, policy or trust rule. A created alias can send its credential only to the exact hosts listed here, with GET and HEAD only unless the host is also listed for writes. Revoking this login ends these rights at once; aliases it created stay and are marked in the dashboard.</p><label><input type="checkbox" name="configure" value="on"> Allow this login to create aliases and vault links</label><label>Destination hosts (exact hostnames, comma separated) <input name="configure_hosts" value="" autocomplete="off"></label><label>Hosts that may also receive write methods (subset of the above) <input name="configure_write_hosts" value="" autocomplete="off"></label><label>Existing vault items it may bind (one per line: vault-connection item-reference; empty means new values only) <textarea name="configure_items" rows="3"></textarea></label><p>Vault connections: ${list}</p></fieldset>`;
 }
 
 function validateResource(value: unknown, origin: string): string | undefined {
@@ -216,7 +235,15 @@ export async function authorize(
     requested.some(
       (scope) =>
         !(
-          externalScopes ?? ["secrets:proxy", "secrets:read", "secrets:write"]
+          externalScopes ?? [
+            "secrets:proxy",
+            "secrets:read",
+            "secrets:write",
+            // Only the AgentSecret CLI may ask; the owner still has to tick it.
+            ...(clientId === DEVICE_CLIENT_ID && !connector
+              ? [CONFIGURE_SCOPE]
+              : []),
+          ]
         ).includes(scope),
     )
   )
@@ -275,6 +302,7 @@ export async function authorize(
         aliases: string[];
         policies: SecretPolicy[];
         connections: VaultConnection[];
+        vaultConnections?: Array<{ id: string; alias: string; provider: string }>;
       }>(env, principal.tenant, {
         op: "create_consent",
         principal,
@@ -326,10 +354,13 @@ export async function authorize(
     const clientName = externalClient?.name || client?.name || clientId;
     const verification = externalClient ? "<p>Unverified client</p>" : "";
     return html(
-      `<h1>Authorize ${escape(Array.from(clientName).slice(0, 120).join(""))}</h1><p>Redirect host: ${escape(new URL(redirectUri).host)}</p>${verification}<p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}.${terms} Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label><button>Authorize client</button></form>`,
+      `<h1>Authorize ${escape(Array.from(clientName).slice(0, 120).join(""))}</h1><p>Redirect host: ${escape(new URL(redirectUri).host)}</p>${verification}<p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}.${terms} Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label>${scopes.includes(CONFIGURE_SCOPE) ? configureFieldset(reviewed.vaultConnections) : ""}<button>Authorize client</button></form>`,
     );
   }
   sameOrigin(request, true);
+  const configure = scopes.includes(CONFIGURE_SCOPE)
+    ? parseConfigureForm(submitted)
+    : undefined;
   const grant: Grant = {
     kind: "code",
     status: "approved",
@@ -353,6 +384,7 @@ export async function authorize(
     consentKey: String(submitted.consent_id || ""),
     requestDigest,
     connector,
+    ...(configure && { configure }),
   });
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
@@ -768,7 +800,12 @@ export async function deviceCode(
     !requestedScopes.length ||
     requestedScopes.some(
       (scope) =>
-        !["secrets:proxy", "secrets:read", "secrets:write"].includes(scope),
+        ![
+          "secrets:proxy",
+          "secrets:read",
+          "secrets:write",
+          CONFIGURE_SCOPE,
+        ].includes(scope),
     )
   )
     throw new HttpError(400, "invalid_scope");
@@ -838,12 +875,14 @@ export async function approveDevice(
     aliases.some((alias: string) => !/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
   )
     throw new HttpError(400, "invalid_alias_grant");
+  const configure = parseConfigureForm(input);
   await authority(env, principal.tenant, {
     op: "approve_device",
     principal,
     userCode: input.user_code,
     aliases,
     consentKey: input.consent_id,
+    ...(configure && { configure }),
   });
   return json({ success: true });
 }
@@ -907,6 +946,6 @@ export async function deviceReview(
   const lifetime = rolling
     ? `First access token expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`
     : `Access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`;
-  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. ${lifetime} Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p>${rolling ? `<p>${ROLLING_LOGIN_TERMS}</p>` : ""}<ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label><button>Approve selected access</button></form>`;
+  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. ${lifetime} Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p>${rolling ? `<p>${ROLLING_LOGIN_TERMS}</p>` : ""}<ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label>${requestedScopes.includes(CONFIGURE_SCOPE) && rolling ? configureFieldset(reviewed.vaultConnections) : ""}<button>Approve selected access</button></form>`;
   return html(form);
 }

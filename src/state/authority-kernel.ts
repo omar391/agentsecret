@@ -56,6 +56,15 @@ import {
 } from "../security/browser-grant";
 import { validateRequestPolicy } from "../security/policy";
 import {
+  CONFIGURE_SCOPE,
+  RELEASE_SCOPE,
+  checkConfigurePolicy,
+  resolveConfigureGrant,
+  type ConfigureGrant,
+} from "../security/configure";
+import { deleteCloudflareToken } from "../security/release";
+import { resolveSecret } from "../vaults/manager";
+import {
   cancelDeletionAttempt,
   deleteAccountRecords,
   findAccountById,
@@ -97,7 +106,34 @@ type SecretSaveRecord = {
   policyBinding?: string;
   executorId?: string;
   target?: string;
+  /** Set when a `secrets:configure` CLI login reserved this write for a new alias. */
+  configureGrantId?: string;
 };
+/** A pending new-value alias creation by a configure CLI login. */
+type ConfigurePending = {
+  operationId: string;
+  grantId: string;
+  connectionId: string;
+  revision: number;
+  /** The validated alias draft, without its vault reference. */
+  draft: string;
+  expiresAt: number;
+};
+/** One credential released to a trusted CI workload (`secrets:release`). */
+type ReleaseRecord = {
+  status: "issuing" | "issued" | "failed" | "revoked" | "expired_cleaned";
+  alias: string;
+  kind: "static" | "cloudflare-mint";
+  agentId: string;
+  policyBinding: string;
+  accountId?: string;
+  childTokenId?: string;
+  createdAt: number;
+  expiresAt: number;
+};
+const RELEASE_ID = /^crd_[A-Za-z0-9_-]{32}$/;
+/** Released credential records outlive their credential so cleanup and revoke can still act. */
+const RELEASE_RETENTION = 7 * 86400;
 type ProxySession = Session & {
   proxyGrantId?: string;
   proxyClientId?: string;
@@ -344,6 +380,13 @@ const AUTHORITY_OPERATIONS = [
   "create_proxy_capability",
   "revoke_proxy_capability",
   "execute_proxy_capability",
+  "configure_vault_connect",
+  "configure_alias",
+  "release_status",
+  "release_issue",
+  "release_complete",
+  "release_revoke",
+  "release_revoke_complete",
   "rate",
 ] as const;
 
@@ -1241,8 +1284,19 @@ export class AuthorityKernel {
             grant.sessionExp || reviewed.sessionExp,
             reviewed.sessionExp,
           );
+          if (
+            grant.scopes.includes(CONFIGURE_SCOPE) &&
+            (grant.clientId !== DEVICE_CLIENT_ID || c.connector === true)
+          )
+            throw new HttpError(400, "invalid_scope");
+          this.applyConfigureDecision(grant, c.configure, p);
           this.remove("consent:" + consentKey);
-        }
+        } else if (
+          grant.configure !== undefined ||
+          c.configure !== undefined ||
+          (grant.kind === "code" && grant.scopes.includes(CONFIGURE_SCOPE))
+        )
+          throw new HttpError(400, "invalid_configure_grant");
         this.put(
           "grant:" + String(c.hash),
           { ...grant, epoch: this.epoch() },
@@ -1318,6 +1372,9 @@ export class AuthorityKernel {
           aliases,
           policies: policies.filter((item) => aliases.includes(item.alias)),
           connections: Object.values(connectionBindings),
+          ...(consentScopes.includes(CONFIGURE_SCOPE) && {
+            vaultConnections: this.connectionSummaries(),
+          }),
         };
       }
       case "peek_grant":
@@ -1402,6 +1459,9 @@ export class AuthorityKernel {
         );
         if (writeRequested && !grant.scopes.includes("secrets:write"))
           throw new HttpError(403, "insufficient_scope");
+        // The configure right is off unless the owner ticked it and set its limits on this page,
+        // and only a customer browser approval (a rolling login family) can carry it.
+        this.applyConfigureDecision(grant, c.configure, p);
         grant.aliases = [...new Set(selected)];
         if (
           grant.aliases.some(
@@ -1481,6 +1541,9 @@ export class AuthorityKernel {
             reviewAliases.includes(item.alias),
           ),
           connections: Object.values(connectionBindings),
+          ...(requestedScopes.includes(CONFIGURE_SCOPE) && {
+            vaultConnections: this.connectionSummaries(),
+          }),
         };
       }
       case "redeem": {
@@ -1592,6 +1655,15 @@ export class AuthorityKernel {
           typeof c.nextRefreshHash === "string" &&
           !!c.nextRefreshHash;
         const at = now();
+        // The configure right lives on the rolling family, so it ends with it. Anything else
+        // (a bootstrap-approved login) never carries it.
+        const configure =
+          rolling && grant.scopes.includes(CONFIGURE_SCOPE)
+            ? grant.configure
+            : undefined;
+        const grantedScopes = configure
+          ? grant.scopes
+          : grant.scopes.filter((scope) => scope !== CONFIGURE_SCOPE);
         const family: DeviceGrant | undefined = rolling
           ? {
               clientId: grant.clientId,
@@ -1600,7 +1672,8 @@ export class AuthorityKernel {
               epoch: this.epoch(),
               jkt: proof.jkt,
               aliases: grant.aliases || [],
-              scopes: grant.scopes,
+              scopes: grantedScopes,
+              ...(configure && { configure }),
               policyBindings: grant.policyBindings,
               policyRevisions: this.policyRevisions(grant.aliases || []),
               approvedBy: grant.parent!,
@@ -1620,7 +1693,7 @@ export class AuthorityKernel {
         session.epoch = this.epoch();
         session.parent = family ? undefined : grant.parent;
         session.audience = grant.audience;
-        session.scopes = grant.scopes;
+        session.scopes = grantedScopes;
         session.aliases = grant.aliases;
         session.policyBindings = grant.policyBindings;
         if (family) {
@@ -1837,6 +1910,14 @@ export class AuthorityKernel {
                     createdAt: family.createdAt,
                     lastUsedAt: family.lastUsedAt,
                     expiresAt: family.exp,
+                    ...(family.configure && {
+                      configure: {
+                        hosts: family.configure.hosts,
+                        writeHosts: family.configure.writeHosts,
+                        bindable: family.configure.bindable,
+                      },
+                      created: family.created || [],
+                    }),
                   },
                 ]
               : [];
@@ -3687,6 +3768,330 @@ export class AuthorityKernel {
           principal: { ...session, hash: capability.sessionHash } as Principal,
         };
       }
+      case "configure_vault_connect": {
+        const { grantId, family } = this.configureLogin(p);
+        const next = c.connection as VaultConnection & { envelope: unknown };
+        const connections = this.get<any[]>("vault:connections") || [];
+        if (
+          !next ||
+          typeof next.id !== "string" ||
+          typeof next.alias !== "string" ||
+          !/^[A-Za-z0-9_-]{1,64}$/.test(next.alias) ||
+          !["bitwarden", "onepassword-service-account"].includes(
+            next.provider,
+          ) ||
+          !next.envelope
+        )
+          throw new HttpError(400, "invalid_vault_connection");
+        // Create only: a configure login can never replace or re-key an existing link.
+        if (connections.some((item) => item.alias === next.alias))
+          throw new HttpError(409, "vault_connection_alias_exists");
+        if (
+          connections.some((item) => item.id === next.id) ||
+          next.revision !== 1
+        )
+          throw new HttpError(409, "vault_connection_revision_conflict");
+        const at = now();
+        const createdVia = { kind: "cli_login" as const, grantId, at };
+        this.put("vault:connections", [
+          ...connections,
+          {
+            id: next.id,
+            alias: next.alias,
+            provider: next.provider,
+            revision: 1,
+            createdAt: at,
+            updatedAt: at,
+            envelope: next.envelope,
+            createdVia,
+          },
+        ]);
+        this.noteConfigured(grantId, family, "vault_connection", next.alias, at);
+        this.configureAudit({
+          event: "configure_vault_connect",
+          via: "CLI login " + grantId,
+          connectionId: next.id,
+          name: next.alias,
+          provider: next.provider,
+        });
+        return {
+          id: next.id,
+          name: next.alias,
+          provider: next.provider,
+          revision: 1,
+        };
+      }
+      case "configure_alias": {
+        const { grantId, family, session } = this.configureLogin(p);
+        const phase = String(c.phase || "");
+        const at = this.secretSaveNow(c.testNow);
+        const alias = String((c.draft as SecretPolicy | undefined)?.alias || c.alias || "");
+        if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
+          throw new HttpError(400, "invalid_policy");
+        const pendingKey = "configure-pending:" + alias;
+        if (phase === "commit" || phase === "abort") {
+          const pending = this.get<ConfigurePending>(pendingKey);
+          const operationId = String(c.operationId || "");
+          if (
+            !pending ||
+            pending.operationId !== operationId ||
+            pending.grantId !== grantId
+          )
+            throw new HttpError(409, "configure_operation_conflict");
+          const recordKey = "secret-save:" + operationId;
+          const record = this.getStored<SecretSaveRecord>(recordKey);
+          if (phase === "abort") {
+            if (record?.status === "in_progress")
+              this.put(recordKey, { ...record, status: "unknown" });
+            this.releaseSecretSaveLock(pending.connectionId, operationId);
+            this.remove(pendingKey);
+            this.configureAudit({
+              event: "configure_alias_failed",
+              via: "CLI login " + grantId,
+              alias,
+            });
+            return { status: "aborted" };
+          }
+          const connection = (this.get<any[]>("vault:connections") || []).find(
+            (item) => item.id === pending.connectionId,
+          );
+          const reference = String(c.reference || "");
+          if (
+            !record ||
+            record.configureGrantId !== grantId ||
+            record.status !== "in_progress" ||
+            record.expiresAt <= at ||
+            this.get<string>("secret-save-active:" + pending.connectionId) !==
+              operationId ||
+            !connection ||
+            connection.revision !== pending.revision ||
+            !savedReferenceValid(connection.provider, reference)
+          )
+            throw new HttpError(409, "save_outcome_unknown");
+          const candidate = {
+            ...(JSON.parse(pending.draft) as SecretPolicy),
+            secretId: reference,
+          };
+          this.assertConfigurableAlias(candidate, family, "new_value", true);
+          this.put(recordKey, {
+            ...record,
+            status: "saved",
+            reference,
+            verified: true,
+          });
+          this.releaseSecretSaveLock(pending.connectionId, operationId);
+          this.remove(pendingKey);
+          return this.createConfiguredAlias(
+            candidate,
+            connection,
+            grantId,
+            family,
+            "new_value",
+            at,
+          );
+        }
+        if (phase !== "item" && phase !== "reserve")
+          throw new HttpError(400, "invalid_configure_request");
+        const connection = (this.get<any[]>("vault:connections") || []).find(
+          (item) => item.alias === c.vault,
+        );
+        if (!connection) throw new HttpError(404, "vault_connection_not_found");
+        const draft = c.draft as SecretPolicy;
+        const mode = phase === "item" ? "item" : "new_value";
+        const candidate: SecretPolicy = {
+          ...draft,
+          connectionId: connection.id,
+          secretId: phase === "item" ? String(c.item || "") : "pending",
+        };
+        this.assertConfigurableAlias(candidate, family, mode, false);
+        if (phase === "item")
+          return this.createConfiguredAlias(
+            candidate,
+            connection,
+            grantId,
+            family,
+            "item",
+            at,
+          );
+        // A new value is written to the vault first; the alias is created only when the write is
+        // verified. The reservation uses the same per-connection lock as every other vault write,
+        // so a dashboard edit or delete of the connection waits for it.
+        if (
+          connection.provider !== "onepassword-connect" ||
+          !this.companionWritesEnabled(connection.provider)
+        )
+          throw new HttpError(409, "provider_write_unsupported");
+        const operationId = String(c.operationId || "");
+        const title = String(c.title || "");
+        const payloadDigest = String(c.payloadDigest || "");
+        if (
+          !/^[A-Za-z0-9_-]{20,128}$/.test(operationId) ||
+          !/^[A-Za-z0-9_-]{43}$/.test(payloadDigest) ||
+          !providerWriteTargetValid(connection.provider, "create", title)
+        )
+          throw new HttpError(400, "invalid_secret_save_request");
+        if (this.getStored("secret-save:" + operationId))
+          throw new HttpError(409, "secret_save_operation_conflict");
+        this.retireExpiredSecretSaveLock(connection.id, at);
+        if (this.get("secret-save-active:" + connection.id))
+          throw new HttpError(409, "secret_save_in_progress");
+        const quotaKey =
+          "usage:" + new Date(at * 1000).toISOString().slice(0, 7);
+        const used = this.get<number>(quotaKey) || 0;
+        if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
+        this.put(quotaKey, used + 1, at + 70 * 86400);
+        this.put("secret-save:" + operationId, {
+          binding: JSON.stringify([
+            connection.id,
+            connection.revision,
+            title,
+            "create",
+            payloadDigest,
+            "configure",
+            grantId,
+            alias,
+          ]),
+          connectionId: connection.id,
+          revision: connection.revision,
+          agentIdentity: session.jkt,
+          alias,
+          intent: "create",
+          target: title,
+          configureGrantId: grantId,
+          expiresAt: at + 120,
+          status: "in_progress",
+        } satisfies SecretSaveRecord);
+        this.put("secret-save-active:" + connection.id, operationId);
+        const { secretId: _pending, ...draftWithoutReference } = candidate;
+        this.put(
+          pendingKey,
+          {
+            operationId,
+            grantId,
+            connectionId: connection.id,
+            revision: connection.revision,
+            draft: JSON.stringify(draftWithoutReference),
+            expiresAt: at + 120,
+          } satisfies ConfigurePending,
+          at + 120,
+        );
+        return { status: "reserved", connection };
+      }
+      case "release_status":
+      case "release_issue": {
+        const session = this.releaseSession(p);
+        const target = this.releaseTarget(session, String(c.alias || ""));
+        if (c.op === "release_status") return { status: "ready" };
+        const credentialId = String(c.credentialId || "");
+        if (!RELEASE_ID.test(credentialId) || this.getStored("release:" + credentialId))
+          throw new HttpError(400, "invalid_credential_id");
+        const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
+        const used = this.get<number>(usageKey) || 0;
+        if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
+        this.put(usageKey, used + 1, now() + 70 * 86400);
+        const release = target.policy.release!;
+        const at = now();
+        const record: ReleaseRecord = {
+          status: "issuing",
+          alias: target.policy.alias,
+          kind: release.kind,
+          agentId: session.agentId!,
+          policyBinding: JSON.stringify(target.policy),
+          ...(release.mint && { accountId: release.mint.accountId }),
+          createdAt: at,
+          expiresAt: at + release.maxTtlSeconds,
+        };
+        this.put(
+          "release:" + credentialId,
+          record,
+          record.expiresAt + RELEASE_RETENTION,
+        );
+        return { ...target, expiresAt: record.expiresAt, kind: release.kind };
+      }
+      case "release_complete": {
+        const session = this.releaseSession(p);
+        const credentialId = String(c.credentialId || "");
+        const key = "release:" + credentialId;
+        const record = this.getStored<ReleaseRecord>(key);
+        if (
+          !RELEASE_ID.test(credentialId) ||
+          !record ||
+          record.agentId !== session.agentId ||
+          record.status !== "issuing"
+        )
+          throw new HttpError(409, "credential_state_conflict");
+        if (c.outcome === "issued") {
+          const childTokenId =
+            record.kind === "cloudflare-mint" ? String(c.childTokenId || "") : "";
+          if (record.kind === "cloudflare-mint" && !/^[0-9a-f]{32}$/.test(childTokenId))
+            throw new HttpError(400, "invalid_child_token");
+          this.put(
+            key,
+            {
+              ...record,
+              status: "issued",
+              ...(childTokenId && { childTokenId }),
+            } satisfies ReleaseRecord,
+            record.expiresAt + RELEASE_RETENTION,
+          );
+        } else
+          this.put(key, { ...record, status: "failed" }, now() + 86400);
+        this.releaseAudit(
+          c.outcome === "issued" ? "credential_issued" : "credential_issue_failed",
+          credentialId,
+          record,
+        );
+        return { status: c.outcome === "issued" ? "issued" : "failed" };
+      }
+      case "release_revoke": {
+        const session = this.releaseSession(p);
+        const credentialId = String(c.credentialId || "");
+        const key = "release:" + credentialId;
+        const record = RELEASE_ID.test(credentialId)
+          ? this.getStored<ReleaseRecord>(key)
+          : null;
+        // Another workload's credential reads as gone: revocation is not an existence oracle.
+        if (
+          !record ||
+          record.agentId !== session.agentId ||
+          !["issuing", "issued"].includes(record.status)
+        )
+          return { status: "gone" };
+        if (record.kind === "static" || !record.childTokenId) {
+          this.put(key, { ...record, status: "revoked" }, now() + 86400);
+          this.releaseAudit("credential_revoked", credentialId, record);
+          return { status: "revoked" };
+        }
+        const target = this.releaseParent(record);
+        if (!target) {
+          // The parent alias changed or disappeared: the child cannot be deleted early and
+          // lapses at its own expiry. Recorded so the owner sees it.
+          this.put(key, { ...record, status: "revoked" }, now() + 86400);
+          this.releaseAudit("credential_revoke_unverified", credentialId, record);
+          return { status: "gone" };
+        }
+        return {
+          status: "delete_child",
+          childTokenId: record.childTokenId,
+          accountId: record.accountId,
+          ...target,
+        };
+      }
+      case "release_revoke_complete": {
+        const session = this.releaseSession(p);
+        const credentialId = String(c.credentialId || "");
+        const key = "release:" + credentialId;
+        const record = this.getStored<ReleaseRecord>(key);
+        if (
+          !record ||
+          record.agentId !== session.agentId ||
+          !["issuing", "issued"].includes(record.status)
+        )
+          return { status: "gone" };
+        this.put(key, { ...record, status: "revoked" }, now() + 86400);
+        this.releaseAudit("credential_revoked", credentialId, record);
+        return { status: "revoked" };
+      }
       case "rate": {
         const key = "rate:" + String(c.key) + ":" + Math.floor(now() / 60);
         const count = this.get<number>(key) || 0;
@@ -3706,6 +4111,298 @@ export class AuthorityKernel {
     // Deployment configuration is server-owned; request/client fields never reach this limit.
     const value = Number(this.env.MONTHLY_ALLOWANCE || 10000);
     return Number.isSafeInteger(value) && value > 0 ? value : 10000;
+  }
+  /** Summaries of every vault connection, for the configure approval form. */
+  private connectionSummaries() {
+    return (this.get<VaultConnection[]>("vault:connections") || []).map(
+      ({ id, alias, provider }) => ({ id, alias, provider }),
+    );
+  }
+  /**
+   * Decide the configure right of an approved CLI login. It stays only when the login requested
+   * it, the owner ticked it with valid limits, and a customer browser session (never the
+   * bootstrap credential) approved it.
+   */
+  private applyConfigureDecision(
+    grant: Grant,
+    decision: unknown,
+    p: Principal,
+  ) {
+    if (
+      decision !== undefined &&
+      decision !== null &&
+      grant.scopes.includes(CONFIGURE_SCOPE) &&
+      !p.bootstrap &&
+      grant.clientId === DEVICE_CLIENT_ID
+    ) {
+      grant.configure = resolveConfigureGrant(
+        decision,
+        this.get<VaultConnection[]>("vault:connections") || [],
+      );
+      return;
+    }
+    if (decision !== undefined && decision !== null)
+      throw new HttpError(400, "invalid_configure_grant");
+    grant.scopes = grant.scopes.filter((scope) => scope !== CONFIGURE_SCOPE);
+    delete grant.configure;
+  }
+  /** The live rolling login behind a configure request, with its owner-set limits. */
+  private configureLogin(p: Principal): {
+    session: Session;
+    family: DeviceGrant & { configure: ConfigureGrant };
+    grantId: string;
+  } {
+    if (!p || p.bootstrap) throw new HttpError(401, "agent_session_required");
+    const session = this.session(p);
+    const family =
+      session.purpose === "agent" ? this.deviceSessionFamily(session) : null;
+    if (
+      !family ||
+      !session.deviceGrantId ||
+      !session.scopes.includes(CONFIGURE_SCOPE) ||
+      !family.scopes.includes(CONFIGURE_SCOPE) ||
+      !family.configure
+    )
+      throw new HttpError(403, "configure_scope_required");
+    return {
+      session,
+      family: family as DeviceGrant & { configure: ConfigureGrant },
+      grantId: session.deviceGrantId,
+    };
+  }
+  /** Create-only and owner-limit checks shared by every configure alias phase. */
+  private assertConfigurableAlias(
+    candidate: SecretPolicy,
+    family: DeviceGrant & { configure: ConfigureGrant },
+    mode: "item" | "new_value",
+    committing: boolean,
+  ) {
+    checkConfigurePolicy(candidate, family.configure, mode);
+    if (
+      (this.get<SecretPolicy[]>("policies") || []).some(
+        (item) => item.alias === candidate.alias,
+      )
+    )
+      throw new HttpError(409, "alias_exists");
+    if (!committing && this.get("configure-pending:" + candidate.alias))
+      throw new HttpError(409, "alias_exists");
+  }
+  private createConfiguredAlias(
+    candidate: SecretPolicy,
+    connection: { id: string; revision: number },
+    grantId: string,
+    family: DeviceGrant,
+    mode: "item" | "new_value",
+    at: number,
+  ) {
+    const saved: SecretPolicy = {
+      ...candidate,
+      connectionId: connection.id,
+      connectionRevision: connection.revision,
+      createdVia: { kind: "cli_login", grantId, at },
+    };
+    for (const key of Object.keys(saved) as Array<keyof SecretPolicy>)
+      if (saved[key] === undefined) delete saved[key];
+    this.savePolicies([
+      ...(this.get<SecretPolicy[]>("policies") || []),
+      saved,
+    ]);
+    this.noteConfigured(grantId, family, "alias", saved.alias, at, saved);
+    this.configureAudit({
+      event: "configure_alias_created",
+      via: "CLI login " + grantId,
+      alias: saved.alias,
+      hosts: saved.allowedDomains,
+      methods: saved.allowedMethods,
+      connectionId: connection.id,
+      mode,
+    });
+    return { status: "created", alias: saved.alias, mode };
+  }
+  /**
+   * Record what a configure login created on its family. An alias it created joins the login's
+   * own aliases (still behind first-use approval), bound to the policy as created.
+   */
+  private noteConfigured(
+    grantId: string,
+    family: DeviceGrant,
+    kind: "alias" | "vault_connection",
+    name: string,
+    at: number,
+    policy?: SecretPolicy,
+  ) {
+    const updated: DeviceGrant = {
+      ...family,
+      created: [...(family.created || []), { kind, name, at }].slice(-50),
+    };
+    if (policy) {
+      updated.aliases = [...new Set([...family.aliases, policy.alias])];
+      updated.policyBindings = {
+        ...family.policyBindings,
+        [policy.alias]: JSON.stringify(policy),
+      };
+      updated.policyRevisions = {
+        ...family.policyRevisions,
+        [policy.alias]: this.policyRevision(policy.alias),
+      };
+    }
+    this.put("device-grant:" + grantId, updated, family.exp);
+  }
+  private configureAudit(event: Record<string, unknown>) {
+    try {
+      this.recordAudit(random(12), { at: new Date().toISOString(), ...event });
+    } catch {
+      throw new HttpError(503, "audit_unavailable");
+    }
+  }
+  /** A workload session federated from a `secrets:release` trust rule. */
+  private releaseSession(p: Principal): Session {
+    if (!p || p.bootstrap) throw new HttpError(401, "agent_session_required");
+    const session = this.session(p);
+    if (
+      session.purpose !== "agent" ||
+      !session.agentId ||
+      session.deviceGrantId ||
+      session.connectorGrantId ||
+      session.scopes.length !== 1 ||
+      session.scopes[0] !== RELEASE_SCOPE
+    )
+      throw new HttpError(403, "insufficient_scope");
+    return session;
+  }
+  /** The releasable alias a workload session may issue, or not_configured. */
+  private releaseTarget(session: Session, alias: string) {
+    const policy = (this.get<SecretPolicy[]>("policies") || []).find(
+      (item) => item.alias === alias,
+    );
+    if (
+      !/^[A-Z][A-Z0-9_]{0,63}$/.test(alias) ||
+      !session.aliases?.includes(alias) ||
+      !policy ||
+      !policy.release
+    )
+      throw new HttpError(404, "release_not_configured");
+    if (session.policyBindings?.[alias] !== JSON.stringify(policy))
+      throw new HttpError(403, "grant_policy_changed");
+    return this.releaseVault(policy)!;
+  }
+  /** Vault material for a release alias; null when the connection no longer matches. */
+  private releaseVault(policy: SecretPolicy, quiet = false) {
+    const connection = policy.connectionId
+      ? (this.get<any[]>("vault:connections") || []).find(
+          (item) => item.id === policy.connectionId,
+        )
+      : null;
+    const tenant = this.instanceName || "default";
+    let failure: string | undefined;
+    if (tenant !== "default" && !policy.connectionId)
+      failure = "vault_connection_required";
+    else if (policy.connectionId && !connection)
+      failure = "vault_connection_unavailable";
+    else if (connection && policy.connectionRevision !== connection.revision)
+      failure = "vault_connection_changed";
+    if (failure) {
+      if (quiet) return null;
+      throw new HttpError(503, failure);
+    }
+    return {
+      policy,
+      vault: connection?.envelope || this.get("vault"),
+      connection: connection || null,
+    };
+  }
+  /** The parent token's vault material for a minted credential, if its alias still mints there. */
+  private releaseParent(record: ReleaseRecord) {
+    const policy = (this.get<SecretPolicy[]>("policies") || []).find(
+      (item) => item.alias === record.alias,
+    );
+    if (
+      !policy ||
+      policy.release?.kind !== "cloudflare-mint" ||
+      policy.release.mint?.accountId !== record.accountId
+    )
+      return null;
+    return this.releaseVault(policy, true);
+  }
+  private releaseAudit(
+    event: string,
+    credentialId: string,
+    record: ReleaseRecord,
+  ) {
+    try {
+      this.recordAudit(random(12), {
+        at: new Date().toISOString(),
+        event,
+        credentialId,
+        alias: record.alias,
+        kind: record.kind === "cloudflare-mint" ? "minted" : "static",
+        expiresAt: record.expiresAt,
+      });
+    } catch {
+      throw new HttpError(503, "audit_unavailable");
+    }
+  }
+  /**
+   * Delete minted child tokens that reached their expiry without a revoke. Cloudflare already
+   * refuses them after `expires_on`; this removes them from the account. A failure leaves the
+   * record for the next alarm.
+   */
+  private async cleanupReleasedCredentials() {
+    const at = now();
+    const due = this.storage
+      .exec<{ key: string; value: string }>(
+        "SELECT key, value FROM records WHERE key LIKE 'release:%'",
+      )
+      .toArray()
+      .map(({ key, value }) => ({
+        key,
+        record: JSON.parse(value) as ReleaseRecord,
+      }))
+      .filter(
+        ({ record }) =>
+          record.kind === "cloudflare-mint" &&
+          record.status === "issued" &&
+          !!record.childTokenId &&
+          record.expiresAt <= at,
+      )
+      .slice(0, 20);
+    for (const { key, record } of due) {
+      const target = this.releaseParent(record);
+      let outcome: "deleted" | "gone" | "unavailable" = "unavailable";
+      if (target) {
+        try {
+          const parent = await resolveSecret(
+            this.instanceName || "default",
+            target.policy,
+            target.vault as never,
+            this.env,
+            target.connection || undefined,
+          );
+          outcome = await deleteCloudflareToken(
+            parent,
+            record.accountId!,
+            record.childTokenId!,
+          );
+        } catch {
+          outcome = "unavailable";
+        }
+      }
+      if (outcome === "unavailable" && target) continue;
+      this.storage.transactionSync(() => {
+        const current = this.getStored<ReleaseRecord>(key);
+        if (current?.status !== "issued") return;
+        this.put(
+          key,
+          { ...current, status: "expired_cleaned" },
+          now() + 86400,
+        );
+        this.releaseAudit(
+          target ? "credential_cleanup" : "credential_cleanup_unverified",
+          key.slice("release:".length),
+          current,
+        );
+      });
+    }
   }
   private configuredConnector(id: string, redirect: string) {
     const client = oauthClient(this.env, id);
@@ -4413,6 +5110,11 @@ export class AuthorityKernel {
       }
     }
 
+    if (
+      !this.get("account:tombstone") &&
+      this.get("account:status") !== "deleted"
+    )
+      await this.cleanupReleasedCredentials();
     this.storage.exec(
       "DELETE FROM records WHERE key IN (SELECT key FROM records WHERE expires <= ? LIMIT 500)",
       now(),

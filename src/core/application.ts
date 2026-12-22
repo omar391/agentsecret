@@ -39,6 +39,11 @@ import {
 } from "../security/connector";
 import { cimdAdvertised, registerClient } from "../security/oauth-clients";
 import { federate } from "../security/oidc";
+import {
+  releaseIssue,
+  releaseRevoke,
+  releaseStatus,
+} from "../security/release";
 import { verifyProof } from "../../protocol/dpop";
 import {
   executorIdForJwk,
@@ -677,6 +682,195 @@ async function agentSecretWrite(
   return json(await performAgentSecretWrite(principal, input, intent, env));
 }
 
+/** Read a bounded JSON object body and authenticate its DPoP agent session over that body. */
+async function agentJson(
+  request: Request,
+  env: Env,
+  invalid: string,
+): Promise<{ principal: Principal; input: Record<string, unknown> }> {
+  const text = await readText(request, 16 * 1024);
+  let input: Record<string, unknown>;
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error();
+    input = value as Record<string, unknown>;
+  } catch {
+    throw new HttpError(400, invalid);
+  }
+  const { principal } = await authenticate(
+    request,
+    env,
+    true,
+    await hash(text),
+  );
+  if (principal.purpose !== "agent")
+    throw new HttpError(403, "agent_session_required");
+  return { principal, input };
+}
+
+/**
+ * POST /api/agent/configure/vault-connections: link a new vault from a `secrets:configure` CLI
+ * login. Bitwarden Secrets Manager access tokens are sealed exactly as the dashboard seals them;
+ * a 1Password service-account link stores only its vault id (its token stays on the device).
+ */
+async function configureVaultConnect(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const { principal, input } = await agentJson(
+    request,
+    env,
+    "invalid_vault_connection",
+  );
+  const keys = Object.keys(input).sort().join(",");
+  let config;
+  if (input.provider === "bitwarden-sm" && keys === "name,provider,token")
+    config = validateVault({ type: "bitwarden", accessToken: input.token });
+  else if (input.provider === "onepassword-sa" && keys === "name,provider,vaultId")
+    config = validateVault({
+      type: "onepassword-service-account",
+      vaultId: input.vaultId,
+    });
+  else throw new HttpError(400, "invalid_vault_connection");
+  if (typeof input.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(input.name))
+    throw new HttpError(400, "invalid_vault_connection_alias");
+  const id = random(24);
+  const envelope = await encryptConfig(config, principal.tenant, env, {
+    accountId: principal.tenant,
+    connectionId: id,
+    revision: 1,
+  });
+  const created = await authority(env, principal.tenant, {
+    op: "configure_vault_connect",
+    principal,
+    connection: {
+      id,
+      alias: input.name,
+      provider: config.type,
+      revision: 1,
+      envelope,
+    },
+  });
+  return json({ status: "created", connection: created });
+}
+
+const CONFIGURE_ALIAS_KEYS = new Set([
+  "alias",
+  "domain",
+  "methods",
+  "paths",
+  "inject",
+  "headerName",
+  "username",
+  "vault",
+  "item",
+  "newValue",
+  "title",
+]);
+
+/**
+ * POST /api/agent/configure/aliases: create (never edit) one alias from a `secrets:configure`
+ * CLI login. The draft passes the dashboard's own policy validation; the authority then applies
+ * the login's owner-set limits. A new value is written to the vault through the same reserved,
+ * verified write path as the dashboard and the alias exists only once that write is verified.
+ */
+async function configureAlias(request: Request, env: Env): Promise<Response> {
+  const { principal, input } = await agentJson(
+    request,
+    env,
+    "invalid_configure_request",
+  );
+  if (Object.keys(input).some((key) => !CONFIGURE_ALIAS_KEYS.has(key)))
+    throw new HttpError(400, "invalid_configure_request");
+  const byItem = typeof input.item === "string";
+  const byValue = typeof input.newValue === "string";
+  if (byItem === byValue || typeof input.vault !== "string")
+    throw new HttpError(400, "invalid_configure_request");
+  const title =
+    input.title === undefined ? String(input.alias || "") : input.title;
+  if (
+    typeof title !== "string" ||
+    !title.trim() ||
+    title.length > 128 ||
+    !isWellFormedUnicode(title) ||
+    /[\u0000-\u001f\u007f]/.test(title)
+  )
+    throw new HttpError(400, "invalid_configure_request");
+  const draft = validatePolicy({
+    alias: input.alias,
+    description: title,
+    allowedDomains: [input.domain],
+    allowedMethods: input.methods,
+    pathPatterns: input.paths,
+    injectionType: input.inject,
+    ...(input.headerName !== undefined && { headerName: input.headerName }),
+    ...(input.username !== undefined && { username: input.username }),
+    ...(byItem && { secretId: input.item }),
+  }) as SecretPolicy;
+  const { secretId: _item, ...policy } = draft;
+  if (byItem)
+    return json(
+      await authority(env, principal.tenant, {
+        op: "configure_alias",
+        principal,
+        phase: "item",
+        draft: policy,
+        vault: input.vault,
+        item: input.item,
+      }),
+    );
+  const value = input.newValue as string;
+  if (!value.length || value.length > 8192 || !isWellFormedUnicode(value))
+    throw new HttpError(400, "invalid_secret_save_input");
+  const operationId = random(24);
+  const reserved = await authority<{
+    connection: { id: string; revision: number; envelope: Envelope };
+  }>(env, principal.tenant, {
+    op: "configure_alias",
+    principal,
+    phase: "reserve",
+    draft: policy,
+    vault: input.vault,
+    operationId,
+    title,
+    payloadDigest: await hash(value),
+  });
+  const finish = (phase: "commit" | "abort", reference?: string) =>
+    authority<Record<string, unknown>>(env, principal.tenant, {
+      op: "configure_alias",
+      principal,
+      phase,
+      alias: policy.alias,
+      operationId,
+      ...(reference && { reference }),
+    });
+  let reference: string;
+  try {
+    const config = validateVault(
+      await decryptConfig(reserved.connection.envelope, principal.tenant, env, {
+        accountId: principal.tenant,
+        connectionId: reserved.connection.id,
+        revision: reserved.connection.revision,
+      }),
+    );
+    ({ reference } = await writeSecret(config, "create", title, value));
+    if (referenceContainsValue(reference, value))
+      throw new HttpError(409, "secret_reference_not_safe");
+  } catch (error) {
+    await finish("abort").catch(() => undefined);
+    throw error instanceof HttpError && error.status < 500
+      ? error
+      : new HttpError(503, "save_outcome_unknown");
+  }
+  try {
+    return json(await finish("commit", reference));
+  } catch (error) {
+    await finish("abort").catch(() => undefined);
+    throw error;
+  }
+}
+
 async function localCompanionSecret(
   request: Request,
   env: Env,
@@ -1262,6 +1456,32 @@ async function routes(
   }
   if (path === "/api/agent/secrets/save" && request.method === "POST")
     return agentSecretWrite(request, env, "create");
+  if (
+    path === "/api/agent/configure/vault-connections" &&
+    request.method === "POST"
+  )
+    return configureVaultConnect(request, env);
+  if (path === "/api/agent/configure/aliases" && request.method === "POST")
+    return configureAlias(request, env);
+  if (
+    [
+      "/api/agent/credentials/issue",
+      "/api/agent/credentials/revoke",
+      "/api/agent/credentials/status",
+    ].includes(path) &&
+    request.method === "POST"
+  ) {
+    const { principal, input } = await agentJson(
+      request,
+      env,
+      "invalid_credential_request",
+    );
+    return path.endsWith("/issue")
+      ? releaseIssue(principal, input, env)
+      : path.endsWith("/revoke")
+        ? releaseRevoke(principal, input, env)
+        : releaseStatus(principal, input, env);
+  }
   if (path === "/api/agent/secrets/provider" && request.method === "GET") {
     const url = new URL(request.url);
     const alias = url.searchParams.get("alias") || "";
@@ -1500,6 +1720,7 @@ async function routes(
               createdAt,
               updatedAt,
               envelope,
+              createdVia,
             }) => ({
               id,
               alias,
@@ -1509,6 +1730,7 @@ async function routes(
               createdAt,
               updatedAt,
               keyId: envelope?.kid ?? null,
+              ...(createdVia && { createdVia }),
             }),
           ),
         });

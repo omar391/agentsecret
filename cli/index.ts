@@ -116,6 +116,16 @@ import {
   writeRuntimeQualificationReceipt,
 } from "./docker-runtime";
 import { realpathSync } from "node:fs";
+import {
+  createCredentialFile,
+  discardCredentialFile,
+  OutFileError,
+  readSecretFd,
+  readSecretPipe,
+  releaseExitCode,
+  SecretInputError,
+  writeCredentialFile,
+} from "./secret-io";
 const args = process.argv.slice(2);
 const command = args.shift() || "help";
 const workloadRequest = command === "request" && args.includes("--workload");
@@ -401,7 +411,12 @@ async function post(
   const data = (await res.json()) as any;
   return { res, data };
 }
-async function login(server: string, device: boolean, writeAccess = false) {
+async function login(
+  server: string,
+  device: boolean,
+  writeAccess = false,
+  configureAccess = false,
+) {
   const existing = load();
   // A device code is created in the account it names; the owner's approval page only finds it in
   // their own account. The browser login needs no account: the owner's sign-in decides it.
@@ -440,9 +455,12 @@ async function login(server: string, device: boolean, writeAccess = false) {
           .split(",")
           .filter(Boolean)
           .map((alias) => alias.trim().toUpperCase()),
-        scope: writeAccess
-          ? ["secrets:proxy", "secrets:read", "secrets:write"]
-          : ["secrets:proxy", "secrets:read"],
+        scope: [
+          "secrets:proxy",
+          "secrets:read",
+          ...(writeAccess ? ["secrets:write"] : []),
+          ...(configureAccess ? ["secrets:configure"] : []),
+        ],
       },
       keys,
     );
@@ -566,9 +584,12 @@ async function login(server: string, device: boolean, writeAccess = false) {
           code_challenge_method: "S256",
           state,
           aliases: option("aliases") || option("alias") || "",
-          scope: writeAccess
-            ? "secrets:proxy secrets:read secrets:write"
-            : "secrets:proxy secrets:read",
+          scope: [
+            "secrets:proxy",
+            "secrets:read",
+            ...(writeAccess ? ["secrets:write"] : []),
+            ...(configureAccess ? ["secrets:configure"] : []),
+          ].join(" "),
         }).toString();
         console.error("Authorize this login in your browser:\n" + url);
         const executable =
@@ -605,8 +626,22 @@ async function login(server: string, device: boolean, writeAccess = false) {
   console.error(
     "Authenticated. Signing key stored by the operating system; session metadata is private to this user.",
   );
+  if (configureAccess && !String(data.scope || "").includes("secrets:configure"))
+    console.error(
+      "The owner did not grant configure access; this login cannot create aliases or vault links.",
+    );
 }
-async function ci(server: string) {
+/** A refused or failed workload exchange, with the broker's status and error code if any. */
+class WorkloadExchangeError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+async function ci(server: string, scope?: "secrets:release") {
   // Actions can mint a new assertion for every invocation. Never fall back to
   // a pre-issued assertion if that exchange is misconfigured or fails.
   const endpoint = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
@@ -640,15 +675,24 @@ async function ci(server: string) {
     assertion = process.env.AGENTSECRET_OIDC_TOKEN;
   }
   if (typeof assertion !== "string" || !assertion || assertion.length > 16384)
-    throw new Error("No CI identity assertion is configured.");
+    throw new WorkloadExchangeError(
+      "No CI identity assertion is configured.",
+      undefined,
+      "no_workload_assertion",
+    );
   const keys = await createSigningPair();
   const result = await post(
     server,
     "/oauth/token/oidc",
-    { oidc_token: assertion },
+    { oidc_token: assertion, ...(scope && { scope }) },
     keys,
   );
-  if (!result.res.ok) throw new Error("Workload exchange denied.");
+  if (!result.res.ok)
+    throw new WorkloadExchangeError(
+      "Workload exchange denied.",
+      result.res.status,
+      typeof result.data?.error === "string" ? result.data.error : undefined,
+    );
   if (
     typeof result.data?.access_token !== "string" ||
     !Number.isSafeInteger(result.data.expires_in) ||
@@ -716,7 +760,12 @@ async function credentials() {
       throw new Error(
         "Authenticate first with agentsecret login --server <origin> --device, or use request --workload for CI.",
       );
-    await login(server, args.includes("--device"), args.includes("--write"));
+    await login(
+      server,
+      args.includes("--device"),
+      args.includes("--write"),
+      args.includes("--configure"),
+    );
     return credentials();
   }
   const keys = await restoreSigningPair(privateKey(server));
@@ -2213,10 +2262,312 @@ async function readSecretInput(): Promise<string> {
     operation.signal.addEventListener("abort", onAbort, { once: true });
   });
 }
+/** Refuse anything outside the command's flags: a value must never ride in argv. */
+function onlyFlags(
+  start: number,
+  valued: string[],
+  bare: string[] = [],
+  repeatable: string[] = [],
+) {
+  const seen = new Set<string>();
+  for (let index = start; index < args.length; index++) {
+    const flag = args[index];
+    const name = flag.startsWith("--") ? flag.slice(2) : "";
+    if (valued.includes(name)) {
+      if (index + 1 >= args.length || args[index + 1].startsWith("--"))
+        throw new Error(`--${name} needs a value.`);
+      index++;
+    } else if (!bare.includes(name))
+      // Never echo the argument: it may be a value someone pasted into argv.
+      throw new Error(
+        `Unknown or misplaced argument at position ${index + 2}; values are read from stdin or --value-fd, never argv.`,
+      );
+    if (seen.has(name) && !repeatable.includes(name))
+      throw new Error(`Use --${name} at most once.`);
+    seen.add(name);
+  }
+}
+function optionValues(name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < args.length - 1; index++)
+    if (args[index] === "--" + name) values.push(args[index + 1]);
+  return values;
+}
+/**
+ * A configure value: an inherited descriptor (`--value-fd`), a piped stdin, or hidden terminal
+ * input. Never argv, never an echoing terminal.
+ */
+async function readConfigureValue(): Promise<string> {
+  const fd = option("value-fd");
+  if (fd !== undefined) return readSecretFd(Number(fd));
+  if (process.stdin.isTTY) return readSecretInput();
+  return readSecretPipe(process.stdin);
+}
+async function configureResponse(response: Response) {
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok)
+    throw new Error(
+      "Configure request refused: " +
+        (typeof data?.error === "string"
+          ? data.error.slice(0, 80)
+          : String(response.status)),
+    );
+  return data;
+}
+async function vaultConnectCommand() {
+  onlyFlags(1, ["provider", "name", "server", "value-fd", "vault-id"], [
+    "token-stdin",
+  ]);
+  const provider = option("provider");
+  const name = option("name") || "";
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name))
+    throw new Error("Pass --name <connection name> (letters, digits, _ or -).");
+  if (provider === "bitwarden-sm") {
+    if (!args.includes("--token-stdin") && option("value-fd") === undefined)
+      throw new Error(
+        "Pass --token-stdin (or --value-fd <n>); the access token is never read from argv.",
+      );
+    const token = await readConfigureValue();
+    const response = await broker("/api/agent/configure/vault-connections", {
+      provider,
+      name,
+      token,
+    });
+    console.log(JSON.stringify(await configureResponse(response)));
+    return;
+  }
+  if (provider === "onepassword-sa") {
+    if (args.includes("--token-stdin") || option("value-fd") !== undefined)
+      throw new Error(
+        "A 1Password service-account token stays on this device and is never sent to the broker. Link the vault with --vault-id, then bind the token locally with: agentsecret providers op-sa configure --alias <alias>.",
+      );
+    const vaultId = option("vault-id") || "";
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(vaultId))
+      throw new Error("Pass --vault-id <1Password vault id>.");
+    const response = await broker("/api/agent/configure/vault-connections", {
+      provider,
+      name,
+      vaultId,
+    });
+    console.log(JSON.stringify(await configureResponse(response)));
+    return;
+  }
+  throw new Error("Pass --provider bitwarden-sm or --provider onepassword-sa.");
+}
+async function aliasCreateCommand() {
+  onlyFlags(
+    1,
+    [
+      "alias",
+      "domain",
+      "method",
+      "path",
+      "inject",
+      "vault",
+      "item",
+      "title",
+      "server",
+      "value-fd",
+    ],
+    ["new-value-stdin"],
+    ["path"],
+  );
+  const alias = (option("alias") || "").toUpperCase();
+  const domain = option("domain") || "";
+  const methods = (option("method") || "")
+    .split(",")
+    .map((method) => method.trim().toUpperCase())
+    .filter(Boolean);
+  const paths = optionValues("path");
+  const inject = option("inject") || "";
+  const vault = option("vault") || "";
+  const item = option("item");
+  const newValue =
+    args.includes("--new-value-stdin") || option("value-fd") !== undefined;
+  if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
+    throw new Error("Pass --alias NAME (A-Z, 0-9, _).");
+  if (!domain || !methods.length || !paths.length || !vault)
+    throw new Error(
+      "Pass --domain, --method, at least one --path and --vault.",
+    );
+  if ((item === undefined) === !newValue)
+    throw new Error("Pass exactly one of --item <ref> or --new-value-stdin.");
+  const injection = /^header:([!#$%&'*+.^_`|~0-9A-Za-z-]{1,80})$/.exec(inject);
+  const basic = /^basic(?::(.{1,256}))?$/.exec(inject);
+  if (inject !== "bearer" && !injection && !basic)
+    throw new Error("Pass --inject bearer, header:<Header-Name> or basic.");
+  const body: Record<string, unknown> = {
+    alias,
+    domain,
+    methods,
+    paths,
+    inject: injection ? "header" : basic ? "basic" : "bearer",
+    ...(injection && { headerName: injection[1] }),
+    ...(basic?.[1] !== undefined && { username: basic[1] }),
+    vault,
+    ...(option("title") !== undefined && { title: option("title") }),
+  };
+  if (item !== undefined) body.item = item;
+  else body.newValue = await readConfigureValue();
+  const response = await broker("/api/agent/configure/aliases", body);
+  console.log(JSON.stringify(await configureResponse(response)));
+}
+/** Print one JSON line and set the documented exit code. */
+function credentialResult(
+  value: Record<string, unknown>,
+  exitCode: number,
+  detail?: string,
+) {
+  if (detail) console.error(detail.slice(0, 200));
+  console.log(JSON.stringify(value));
+  process.exitCode = exitCode;
+}
+const CREDENTIAL_STATUS: Record<3 | 4 | 5, string> = {
+  3: "not_configured",
+  4: "refused",
+  5: "unavailable",
+};
+async function credentialCommand() {
+  const sub = args[0];
+  try {
+    onlyFlags(1, ["alias", "out-file", "id", "server"], ["workload"]);
+    if (!args.includes("--workload"))
+      throw new OutFileError(
+        "credential commands run only in a CI workload: pass --workload.",
+      );
+    if (!["issue", "revoke", "status"].includes(sub))
+      throw new OutFileError("Use credential issue, revoke or status.");
+  } catch (error) {
+    credentialResult(
+      { status: "refused" },
+      4,
+      error instanceof Error ? error.message : undefined,
+    );
+    return;
+  }
+  const alias = option("alias") || "";
+  const id = option("id") || "";
+  if (
+    (sub !== "revoke" && !/^[A-Z][A-Z0-9_]{0,63}$/.test(alias)) ||
+    (sub === "revoke" && !/^crd_[A-Za-z0-9_-]{32}$/.test(id))
+  ) {
+    credentialResult(
+      { status: sub === "revoke" ? "unavailable" : "refused" },
+      sub === "revoke" ? 5 : 4,
+      sub === "revoke" ? "Pass --id crd_<id>." : "Pass --alias NAME.",
+    );
+    return;
+  }
+  let file: { fd: number; path: string } | undefined;
+  if (sub === "issue") {
+    try {
+      file = createCredentialFile(option("out-file") || "");
+    } catch (error) {
+      credentialResult(
+        { status: "refused" },
+        4,
+        error instanceof Error ? error.message : undefined,
+      );
+      return;
+    }
+  }
+  const fail = (code: 3 | 4 | 5, detail: string) => {
+    if (file) discardCredentialFile(file);
+    if (sub === "revoke") credentialResult({ status: "unavailable" }, 5, detail);
+    else if (sub === "status" && code === 3)
+      credentialResult({ status: "not_configured" }, 3);
+    else credentialResult({ status: CREDENTIAL_STATUS[code] }, code, detail);
+  };
+  let session;
+  try {
+    session = await ci(
+      serverOrigin(option("server") || process.env.AGENTSECRET_SERVER || ""),
+      "secrets:release",
+    );
+  } catch (error) {
+    if (error instanceof WorkloadExchangeError)
+      fail(releaseExitCode(error.status, error.code), error.message);
+    else fail(5, "Workload exchange unavailable.");
+    return;
+  }
+  const route = "/api/agent/credentials/" + sub;
+  let response: Response;
+  let data: any = null;
+  try {
+    response = await broker(
+      route,
+      sub === "revoke" ? { credentialId: id } : { alias },
+      session,
+    );
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+  } catch {
+    fail(5, "Broker unavailable.");
+    return;
+  }
+  if (!response.ok) {
+    const code = typeof data?.error === "string" ? data.error : undefined;
+    fail(
+      releaseExitCode(response.status, code),
+      "Broker refused: " + (code ? code.slice(0, 60) : response.status),
+    );
+    return;
+  }
+  if (sub === "status") {
+    if (data?.status === "ready") credentialResult({ status: "ready" }, 0);
+    else fail(5, "Unexpected broker response.");
+    return;
+  }
+  if (sub === "revoke") {
+    if (data?.status === "revoked" || data?.status === "gone")
+      credentialResult({ status: data.status }, 0);
+    else fail(5, "Unexpected broker response.");
+    return;
+  }
+  const credentialId = data?.credentialId;
+  const value = data?.value;
+  const expiresAt = data?.expiresAt;
+  const kind = data?.kind;
+  if (
+    typeof credentialId !== "string" ||
+    !/^crd_[A-Za-z0-9_-]{32}$/.test(credentialId) ||
+    typeof value !== "string" ||
+    !value ||
+    !Number.isSafeInteger(expiresAt) ||
+    (kind !== "minted" && kind !== "static")
+  ) {
+    fail(5, "Unexpected broker response.");
+    return;
+  }
+  try {
+    writeCredentialFile(file!, value);
+  } catch {
+    discardCredentialFile({ fd: -1, path: file!.path });
+    // Do not leave a live credential nobody holds.
+    await broker("/api/agent/credentials/revoke", { credentialId }, session)
+      .then((revoked) => revoked.body?.cancel())
+      .catch(() => undefined);
+    credentialResult(
+      { status: "unavailable" },
+      5,
+      "The credential file could not be written; the credential was revoked.",
+    );
+    return;
+  }
+  credentialResult({ status: "issued", credentialId, expiresAt, kind }, 0);
+}
 async function main() {
   if (command === "help" || command === "--help" || command === "-h") {
     console.log(
-      "agentsecret login --server <HTTPS origin> [--device] [--write] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin] [--workload] [--status-only]\n--workload exchanges a fresh OIDC assertion and implies --status-only. Status output contains only status (null if unavailable) and ok.\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
+      "agentsecret login --server <HTTPS origin> [--device] [--write] [--configure] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin] [--workload] [--status-only]\n--workload exchanges a fresh OIDC assertion and implies --status-only. Status output contains only status (null if unavailable) and ok.\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nagentsecret vault connect --provider bitwarden-sm|onepassword-sa --name <n> (--token-stdin | --vault-id <id>)   # needs a --configure login; token from stdin or --value-fd only\nagentsecret alias create --alias NAME --domain D --method GET[,HEAD] --path <pattern> [--path ...] --inject bearer|header:<H>|basic[:user] --vault <name> (--item <ref> | --new-value-stdin) [--title <t>]   # create-only, within the owner's configure limits\nagentsecret credential issue|revoke|status --workload (--alias <ALIAS> [--out-file <new path>] | --id crd_...)   # CI release: one JSON line; exit 0 ok, 3 not configured, 4 refused, 5 unavailable\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
     );
     console.log(
       "agentsecret secrets fulfill --request-id <id>   # complete an existing pending service-account request locally; hidden value prompt",
@@ -2245,7 +2596,20 @@ async function main() {
       ),
       args.includes("--device"),
       args.includes("--write"),
+      args.includes("--configure"),
     );
+    return;
+  }
+  if (command === "vault" && args[0] === "connect") {
+    await vaultConnectCommand();
+    return;
+  }
+  if (command === "alias" && args[0] === "create") {
+    await aliasCreateCommand();
+    return;
+  }
+  if (command === "credential") {
+    await credentialCommand();
     return;
   }
   if (command === "ensure") {

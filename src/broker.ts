@@ -308,6 +308,7 @@ export function validatePolicy(input: unknown): BrokerPolicy {
       !p.secretId)
   )
     throw new HttpError(400, "invalid_secret_write_policy");
+  const release = validateReleasePolicy(p.release);
   validateBrokerRules(p);
   return {
     alias: p.alias,
@@ -325,6 +326,73 @@ export function validatePolicy(input: unknown): BrokerPolicy {
     secretWrite: p.secretWrite,
     body_templates: p.body_templates,
     response_fields: p.response_fields,
+    release,
+  };
+}
+const CLOUDFLARE_ID = /^[0-9a-f]{32}$/;
+/**
+ * Owner opt-in for CI credential release. Static releases hand out the stored value; a
+ * cloudflare-mint release uses the stored value as a parent token to mint a short-lived child
+ * with exactly the listed account, permission groups and resources.
+ */
+export function validateReleasePolicy(
+  input: unknown,
+): SecretPolicy["release"] | undefined {
+  if (input === undefined) return undefined;
+  const invalid = (): never => {
+    throw new HttpError(400, "invalid_release_policy");
+  };
+  if (!isRecord(input)) return invalid();
+  if (
+    Object.keys(input).some(
+      (key) => !["kind", "maxTtlSeconds", "mint"].includes(key),
+    ) ||
+    (input.kind !== "static" && input.kind !== "cloudflare-mint") ||
+    !Number.isSafeInteger(input.maxTtlSeconds) ||
+    (input.maxTtlSeconds as number) < 60 ||
+    (input.maxTtlSeconds as number) > 900
+  )
+    return invalid();
+  if (input.kind === "static") {
+    if (input.mint !== undefined) return invalid();
+    return { kind: "static", maxTtlSeconds: input.maxTtlSeconds as number };
+  }
+  const mint = input.mint;
+  if (
+    !isRecord(mint) ||
+    Object.keys(mint).some(
+      (key) => !["accountId", "permissionGroups", "resources"].includes(key),
+    ) ||
+    typeof mint.accountId !== "string" ||
+    !CLOUDFLARE_ID.test(mint.accountId) ||
+    !Array.isArray(mint.permissionGroups) ||
+    !mint.permissionGroups.length ||
+    mint.permissionGroups.length > 20 ||
+    mint.permissionGroups.some(
+      (group) => typeof group !== "string" || !CLOUDFLARE_ID.test(group),
+    ) ||
+    new Set(mint.permissionGroups).size !== mint.permissionGroups.length ||
+    !isRecord(mint.resources) ||
+    !Object.keys(mint.resources).length ||
+    Object.keys(mint.resources).length > 20 ||
+    Object.entries(mint.resources).some(
+      ([key, value]) =>
+        key.length > 256 ||
+        !/^com\.cloudflare\.[a-z0-9_.*-]+$/.test(key) ||
+        // Never an account-wide or user-wide wildcard reaching another account.
+        !key.includes(mint.accountId as string) ||
+        value !== "*",
+    )
+  )
+    return invalid();
+  return {
+    kind: "cloudflare-mint",
+    maxTtlSeconds: input.maxTtlSeconds as number,
+    mint: {
+      accountId: mint.accountId,
+      permissionGroups: [...(mint.permissionGroups as string[])],
+      resources: { ...(mint.resources as Record<string, string>) },
+    },
   };
 }
 export function normalize(input: unknown): ProxyRequestParams {
