@@ -245,6 +245,8 @@ export function useAppController() {
         fieldId?: string;
         fieldPath?: string;
       };
+      /** Owner-set CI release opt-in; kept as is when the form saves the alias again. */
+      release?: Record<string, unknown>;
     }>
   >([]);
 
@@ -442,6 +444,7 @@ export function useAppController() {
         secretId: p.secretId,
         connectionRevision: p.connectionRevision,
         findSelector: p.findSelector,
+        ...(p.release ? { release: p.release } : {}),
       })),
     );
     setPoliciesLoaded(true);
@@ -1017,11 +1020,17 @@ export function useAppController() {
             : {}),
         };
       }
+      const alias = newAlias.toUpperCase().trim();
+      // Saving an existing alias replaces it: carry its CI release opt-in over, which this form
+      // does not edit, so an edit never silently turns release off.
+      const existingRelease = policies.find(
+        (policy) => policy.alias === alias,
+      )?.release;
       const res = await fetch("/api/user/policies", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          alias: newAlias.toUpperCase().trim(),
+          alias,
           description: newDesc.trim() || "Custom alias",
           allowedDomains: newDomains.split(",").map((v) => v.trim()),
           allowedMethods: newMethods
@@ -1045,6 +1054,7 @@ export function useAppController() {
                 },
               }
             : {}),
+          ...(existingRelease ? { release: existingRelease } : {}),
         }),
       });
       if (!res.ok) throw new Error("Policy rejected");

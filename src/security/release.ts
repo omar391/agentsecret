@@ -119,7 +119,9 @@ export async function deleteCloudflareToken(
 type Target = {
   policy: SecretPolicy;
   vault: Envelope | null;
-  connection: ({ id: string; revision: number } & Record<string, unknown>) | null;
+  connection:
+    | ({ id: string; revision: number } & Record<string, unknown>)
+    | null;
 };
 
 async function storedValue(principal: Principal, target: Target, env: Env) {
@@ -227,7 +229,10 @@ export async function releaseIssue(
   });
 }
 
-/** POST /api/agent/credentials/revoke {credentialId} */
+/**
+ * POST /api/agent/credentials/revoke {credentialId}. A minted child is deleted at Cloudflare; a
+ * static value cannot be ended here and answers `not_revocable` (it lives until rotated).
+ */
 export async function releaseRevoke(
   principal: Principal,
   input: Record<string, unknown>,
@@ -235,7 +240,7 @@ export async function releaseRevoke(
 ): Promise<Response> {
   exactKeys(input, "credentialId");
   const decision = await authority<
-    | { status: "revoked" | "gone" }
+    | { status: "revoked" | "gone" | "not_revocable" }
     | (Target & {
         status: "delete_child";
         childTokenId: string;

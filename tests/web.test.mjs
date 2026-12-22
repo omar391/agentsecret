@@ -597,6 +597,116 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
   assert.equal(policyPostCount, 1, "padded URL input is refused before POST");
 });
 
+test("saving an existing alias from the policy form keeps its CI release opt-in", async (t) => {
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  const release = {
+    kind: "cloudflare-mint",
+    maxTtlSeconds: 600,
+    mint: {
+      accountId: "0123456789abcdef0123456789abcdef",
+      permissionGroups: ["fedcba9876543210fedcba9876543210"],
+      resources: {
+        "com.cloudflare.api.account.0123456789abcdef0123456789abcdef": "*",
+      },
+    },
+  };
+  const saved = [];
+  globalThis.window = {
+    location: {
+      search: "?view=dashboard&tab=policies",
+      origin: "https://broker.example.test",
+    },
+  };
+  globalThis.fetch = async (url, options = {}) => {
+    if (url === "/api/auth/me")
+      return Response.json({
+        authenticated: true,
+        user: {
+          id: "synthetic-account",
+          name: "Synthetic User",
+          provider: "github",
+          plan: "free",
+          quotaUsed: 0,
+          quotaLimit: 10000,
+        },
+      });
+    if (url === "/api/user/policies" && options.method === "POST") {
+      saved.push(JSON.parse(options.body));
+      return Response.json({ success: true });
+    }
+    if (url === "/api/user/policies")
+      return Response.json({
+        policies: [
+          {
+            alias: "CF_STAGING_RELEASE",
+            description: "Staging parent",
+            allowedDomains: ["api.cloudflare.com"],
+            allowedMethods: ["GET"],
+            injectionType: "bearer",
+            connectionId: "bws-release",
+            secretId: "11111111-2222-4333-8444-555555555555",
+            connectionRevision: 1,
+            release,
+          },
+        ],
+      });
+    if (url === "/api/user/vault-connections")
+      return Response.json({
+        providerCapabilities: {},
+        connections: [
+          {
+            id: "bws-release",
+            alias: "owner-bws",
+            provider: "bitwarden",
+            revision: 1,
+            capabilities: { read: true },
+          },
+        ],
+      });
+    throw new Error("Unexpected policy UI fixture request: " + url);
+  };
+  let renderer;
+  t.after(() => {
+    if (renderer) act(() => renderer.unmount());
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+  });
+  await act(async () => {
+    renderer = create(React.createElement(App));
+  });
+  const input = (placeholder) =>
+    renderer.root
+      .findAllByType("input")
+      .find((item) => item.props.placeholder === placeholder);
+  const submit = async (alias) => {
+    await act(async () => {
+      input("MY_SERVICE_KEY").props.onChange({ target: { value: alias } });
+      input("Provider reference").props.onChange({
+        target: { value: "11111111-2222-4333-8444-555555555555" },
+      });
+    });
+    const form = renderer.root
+      .findAllByType("form")
+      .find((item) =>
+        item
+          .findAllByType("button")
+          .some((button) => button.children.includes("+ Register Policy")),
+      );
+    await act(async () => {
+      await form.props.onSubmit({ preventDefault() {} });
+    });
+  };
+  // Editing the releasable alias keeps release on; a new alias gets none.
+  await submit("cf_staging_release");
+  await submit("NEW_ALIAS");
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0].alias, "CF_STAGING_RELEASE");
+  assert.deepEqual(saved[0].release, release);
+  assert.equal(saved[1].alias, "NEW_ALIAS");
+  assert.equal(Object.hasOwn(saved[1], "release"), false);
+});
+
 test("owner approves a public executor and issues a short-lived protected action grant", async (t) => {
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;

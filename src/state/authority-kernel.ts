@@ -16,6 +16,7 @@ import {
   now,
   random,
   reference,
+  tenantId,
 } from "../security/primitives";
 import {
   CONNECTOR_ACCESS_TTL,
@@ -121,7 +122,14 @@ type ConfigurePending = {
 };
 /** One credential released to a trusted CI workload (`secrets:release`). */
 type ReleaseRecord = {
-  status: "issuing" | "issued" | "failed" | "revoked" | "expired_cleaned";
+  status:
+    | "issuing"
+    | "issued"
+    | "failed"
+    | "revoked"
+    | "not_revocable"
+    | "expired_cleaned"
+    | "cleanup_abandoned";
   alias: string;
   kind: "static" | "cloudflare-mint";
   agentId: string;
@@ -130,10 +138,27 @@ type ReleaseRecord = {
   childTokenId?: string;
   createdAt: number;
   expiresAt: number;
+  /** Failed expiry-cleanup attempts of a minted child; dropped after RELEASE_CLEANUP_ATTEMPTS. */
+  cleanupAttempts?: number;
 };
+/**
+ * A cloudflare-mint alias holds a token that can create tokens. It is released to CI only as
+ * short-lived children and is never proxied or handed to a local execution.
+ */
+function assertProxyable(policy: SecretPolicy) {
+  if (policy.release?.kind === "cloudflare-mint")
+    throw new HttpError(403, "release_only_alias");
+}
 const RELEASE_ID = /^crd_[A-Za-z0-9_-]{32}$/;
 /** Released credential records outlive their credential so cleanup and revoke can still act. */
 const RELEASE_RETENTION = 7 * 86400;
+/** Expired minted children the alarm tries to delete per run, and how often before giving up. */
+const RELEASE_CLEANUP_BATCH = 20;
+const RELEASE_CLEANUP_ATTEMPTS = 10;
+/** What one configure login, and all configure logins of an account, may create. */
+const CONFIGURE_LOGIN_CREATIONS = 20;
+const CONFIGURE_ACCOUNT_ALIASES = 100;
+const CONFIGURE_ACCOUNT_VAULT_LINKS = 20;
 type ProxySession = Session & {
   proxyGrantId?: string;
   proxyClientId?: string;
@@ -2039,6 +2064,9 @@ export class AuthorityKernel {
         return slow ? "slow_down" : "authorization_pending";
       }
       case "federate": {
+        // No workload session is minted for an account that is being deleted.
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const session = c.session as Session;
         this.replay(c.proof as Proof);
         session.policyBindings = this.bindPolicies(session.aliases || []);
@@ -2808,7 +2836,10 @@ export class AuthorityKernel {
         const activeGrantCount = this.storage
           .exec<{
             count: number;
-          }>("SELECT COUNT(*) AS count FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?", now())
+          }>(
+            "SELECT COUNT(*) AS count FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?",
+            now(),
+          )
           .toArray()[0]?.count;
         if ((activeGrantCount || 0) >= 100)
           throw new HttpError(409, "browser_grant_limit_reached");
@@ -2942,7 +2973,10 @@ export class AuthorityKernel {
           .exec<{
             key: string;
             value: string;
-          }>("SELECT key, value FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?", revokedAt)
+          }>(
+            "SELECT key, value FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?",
+            revokedAt,
+          )
           .toArray()) {
           const grant = JSON.parse(row.value) as BrowserGrantRecord;
           if (
@@ -3547,6 +3581,7 @@ export class AuthorityKernel {
           (item) => item.alias === c.alias,
         );
         if (!policy) throw new HttpError(404, "alias_not_found");
+        assertProxyable(policy);
         if (
           session.purpose === "agent" &&
           (!session.policyBindings?.[String(c.alias)] ||
@@ -3638,6 +3673,7 @@ export class AuthorityKernel {
           (item) => item.alias === alias,
         );
         if (!policy) throw new HttpError(404, "alias_not_found");
+        assertProxyable(policy);
         if (
           !session.policyBindings ||
           session.policyBindings[alias] !== JSON.stringify(policy)
@@ -3662,7 +3698,10 @@ export class AuthorityKernel {
           this.storage
             .exec<{
               count: number;
-            }>("SELECT COUNT(*) AS count FROM records WHERE key LIKE 'proxy-capability:%' AND expires > ?", now())
+            }>(
+              "SELECT COUNT(*) AS count FROM records WHERE key LIKE 'proxy-capability:%' AND expires > ?",
+              now(),
+            )
             .toArray()[0]?.count || 0;
         if (activeCapabilities >= 100)
           throw new HttpError(429, "proxy_capability_limit");
@@ -3753,6 +3792,7 @@ export class AuthorityKernel {
           policy.connectionRevision !== capability.connectionRevision
         )
           throw new HttpError(403, "grant_policy_changed");
+        assertProxyable(policy);
         if (
           !validateRequestPolicy(policy, capability.url, capability.method)
             .isValid
@@ -3796,6 +3836,8 @@ export class AuthorityKernel {
         };
       }
       case "configure_vault_connect": {
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const { grantId, family } = this.configureLogin(p);
         const next = c.connection as VaultConnection & { envelope: unknown };
         const connections = this.get<any[]>("vault:connections") || [];
@@ -3818,6 +3860,7 @@ export class AuthorityKernel {
           next.revision !== 1
         )
           throw new HttpError(409, "vault_connection_revision_conflict");
+        this.assertConfigureCapacity(grantId, family, "vault_connection");
         const at = now();
         const createdVia = { kind: "cli_login" as const, grantId, at };
         this.put("vault:connections", [
@@ -3855,8 +3898,13 @@ export class AuthorityKernel {
         };
       }
       case "configure_alias": {
-        const { grantId, family, session } = this.configureLogin(p);
         const phase = String(c.phase || "");
+        // An interrupted new-value write must still release its lock and record its outcome as
+        // unknown when the login was revoked (or lapsed) mid-write, so abort needs no live login.
+        if (phase === "abort") return this.abortConfiguredAlias(p, c);
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
+        const { grantId, family, session } = this.configureLogin(p);
         const at = this.secretSaveNow(c.testNow);
         const alias = String(
           (c.draft as SecretPolicy | undefined)?.alias || c.alias || "",
@@ -3864,7 +3912,7 @@ export class AuthorityKernel {
         if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
           throw new HttpError(400, "invalid_policy");
         const pendingKey = "configure-pending:" + alias;
-        if (phase === "commit" || phase === "abort") {
+        if (phase === "commit") {
           const pending = this.get<ConfigurePending>(pendingKey);
           const operationId = String(c.operationId || "");
           if (
@@ -3875,18 +3923,6 @@ export class AuthorityKernel {
             throw new HttpError(409, "configure_operation_conflict");
           const recordKey = "secret-save:" + operationId;
           const record = this.getStored<SecretSaveRecord>(recordKey);
-          if (phase === "abort") {
-            if (record?.status === "in_progress")
-              this.put(recordKey, { ...record, status: "unknown" });
-            this.releaseSecretSaveLock(pending.connectionId, operationId);
-            this.remove(pendingKey);
-            this.configureAudit({
-              event: "configure_alias_failed",
-              via: "CLI login " + grantId,
-              alias,
-            });
-            return { status: "aborted" };
-          }
           const connection = (this.get<any[]>("vault:connections") || []).find(
             (item) => item.id === pending.connectionId,
           );
@@ -3907,7 +3943,13 @@ export class AuthorityKernel {
             ...(JSON.parse(pending.draft) as SecretPolicy),
             secretId: reference,
           };
-          this.assertConfigurableAlias(candidate, family, "new_value", true);
+          this.assertConfigurableAlias(
+            candidate,
+            grantId,
+            family,
+            "new_value",
+            true,
+          );
           this.put(recordKey, {
             ...record,
             status: "saved",
@@ -3938,7 +3980,21 @@ export class AuthorityKernel {
           connectionId: connection.id,
           secretId: phase === "item" ? String(c.item || "") : "pending",
         };
-        this.assertConfigurableAlias(candidate, family, mode, false);
+        this.assertConfigurableAlias(candidate, grantId, family, mode, false);
+        this.assertConfigureCapacity(grantId, family, "alias");
+        if (phase === "item") {
+          // The parent token of a minting alias is never proxied, so it cannot be bound again.
+          const item = String(c.item || "").split("#")[0];
+          if (
+            (this.get<SecretPolicy[]>("policies") || []).some(
+              (policy) =>
+                policy.release?.kind === "cloudflare-mint" &&
+                policy.connectionId === connection.id &&
+                String(policy.secretId || "").split("#")[0] === item,
+            )
+          )
+            throw new HttpError(403, "configure_item_reserved");
+        }
         if (phase === "item")
           return this.createConfiguredAlias(
             candidate,
@@ -4019,6 +4075,8 @@ export class AuthorityKernel {
       }
       case "release_status":
       case "release_issue": {
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
         const session = this.releaseSession(p);
         const target = this.releaseTarget(session, String(c.alias || ""));
         if (c.op === "release_status") return { status: "ready" };
@@ -4100,13 +4158,27 @@ export class AuthorityKernel {
           ? this.getStored<ReleaseRecord>(key)
           : null;
         // Another workload's credential reads as gone: revocation is not an existence oracle.
-        if (
-          !record ||
-          record.agentId !== session.agentId ||
-          !["issuing", "issued"].includes(record.status)
-        )
+        if (!record || record.agentId !== session.agentId)
           return { status: "gone" };
-        if (record.kind === "static" || !record.childTokenId) {
+        // A static value is the stored secret itself: nothing here can end it early. It stays
+        // valid until the owner rotates it, and the answer says so instead of claiming a revoke.
+        if (
+          record.kind === "static" &&
+          ["issuing", "issued", "not_revocable"].includes(record.status)
+        ) {
+          if (record.status !== "not_revocable") {
+            this.put(
+              key,
+              { ...record, status: "not_revocable" },
+              record.expiresAt + RELEASE_RETENTION,
+            );
+            this.releaseAudit("credential_not_revocable", credentialId, record);
+          }
+          return { status: "not_revocable" };
+        }
+        if (!["issuing", "issued"].includes(record.status))
+          return { status: "gone" };
+        if (!record.childTokenId) {
           this.put(key, { ...record, status: "revoked" }, now() + 86400);
           this.releaseAudit("credential_revoked", credentialId, record);
           return { status: "revoked" };
@@ -4226,6 +4298,7 @@ export class AuthorityKernel {
   /** Create-only and owner-limit checks shared by every configure alias phase. */
   private assertConfigurableAlias(
     candidate: SecretPolicy,
+    grantId: string,
     family: DeviceGrant & { configure: ConfigureGrant },
     mode: "item" | "new_value",
     committing: boolean,
@@ -4239,6 +4312,151 @@ export class AuthorityKernel {
       throw new HttpError(409, "alias_exists");
     if (!committing && this.get("configure-pending:" + candidate.alias))
       throw new HttpError(409, "alias_exists");
+    if (this.configureAliasReserved(candidate.alias, grantId))
+      throw new HttpError(403, "configure_alias_reserved");
+  }
+  /**
+   * Whether an alias name is already relied on by CI or by another live login. A configure login
+   * may not create such a name: a stolen login could otherwise pre-create e.g. a workload's
+   * CLOUDFLARE_API with its own value and the workload would use it. The owner can still create
+   * it from the dashboard. Names on the configure login's own family stay creatable.
+   */
+  private configureAliasReserved(alias: string, grantId: string): boolean {
+    const tenant = this.instanceName || "default";
+    let rules: unknown;
+    try {
+      rules = JSON.parse(this.env.WORKLOAD_TRUST || "[]");
+    } catch {
+      rules = null;
+    }
+    // Unreadable trust configuration cannot be checked: fail closed.
+    if (!Array.isArray(rules)) return true;
+    for (const rule of rules as Array<Record<string, unknown>>) {
+      if (!rule || typeof rule !== "object") continue;
+      let ruleTenant: string | null;
+      try {
+        ruleTenant = tenantId(rule.tenant);
+      } catch {
+        ruleTenant = null;
+      }
+      // A rule whose tenant cannot be read may be this tenant's.
+      if (ruleTenant !== null && ruleTenant !== tenant) continue;
+      if (!Array.isArray(rule.aliases)) continue;
+      if (
+        rule.aliases.some(
+          (name) => typeof name === "string" && name.toUpperCase() === alias,
+        )
+      )
+        return true;
+    }
+    const at = now();
+    const epoch = this.epoch();
+    const rows = this.storage
+      .exec<{
+        key: string;
+        value: string;
+      }>("SELECT key, value FROM records WHERE (key LIKE 'session:%' OR key LIKE 'device-grant:%' OR key LIKE 'connector-grant:%') AND (expires IS NULL OR expires > ?) AND instr(value, ?) > 0", at, JSON.stringify(alias))
+      .toArray();
+    for (const { key, value } of rows) {
+      if (key === "device-grant:" + grantId) continue;
+      let record: {
+        aliases?: unknown;
+        epoch?: unknown;
+        exp?: unknown;
+        deviceGrantId?: unknown;
+      };
+      try {
+        record = JSON.parse(value);
+      } catch {
+        continue;
+      }
+      if (
+        !Array.isArray(record.aliases) ||
+        !record.aliases.includes(alias) ||
+        record.epoch !== epoch ||
+        (typeof record.exp === "number" && record.exp <= at) ||
+        (key.startsWith("session:") && record.deviceGrantId === grantId)
+      )
+        continue;
+      return true;
+    }
+    return false;
+  }
+  /** Caps on what configure logins may create, per login and per account. */
+  private assertConfigureCapacity(
+    grantId: string,
+    family: DeviceGrant,
+    kind: "alias" | "vault_connection",
+  ) {
+    const at = now();
+    const pending = this.storage
+      .exec<{ value: string }>(
+        "SELECT value FROM records WHERE key LIKE 'configure-pending:%' AND (expires IS NULL OR expires > ?)",
+        at,
+      )
+      .toArray()
+      .map(({ value }) => JSON.parse(value) as ConfigurePending);
+    const ownPending = pending.filter((item) => item.grantId === grantId);
+    if (
+      (family.created || []).length + ownPending.length >=
+      CONFIGURE_LOGIN_CREATIONS
+    )
+      throw new HttpError(429, "configure_limit_reached");
+    if (kind === "alias") {
+      const created = (this.get<SecretPolicy[]>("policies") || []).filter(
+        (policy) => policy.createdVia?.kind === "cli_login",
+      ).length;
+      if (created + pending.length >= CONFIGURE_ACCOUNT_ALIASES)
+        throw new HttpError(429, "configure_limit_reached");
+    } else {
+      const linked = (
+        this.get<VaultConnection[]>("vault:connections") || []
+      ).filter(
+        (connection) => connection.createdVia?.kind === "cli_login",
+      ).length;
+      if (linked >= CONFIGURE_ACCOUNT_VAULT_LINKS)
+        throw new HttpError(429, "configure_limit_reached");
+    }
+  }
+  /**
+   * Release an interrupted new-value write. It matches the reservation's own login through the
+   * calling token's stored session, live or not, so a login revoked mid-write still frees the
+   * per-connection lock and leaves the write recorded as outcome unknown.
+   */
+  private abortConfiguredAlias(p: Principal, c: Command) {
+    const alias = String(c.alias || "");
+    if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
+      throw new HttpError(400, "invalid_policy");
+    const pendingKey = "configure-pending:" + alias;
+    const pending = this.getStored<ConfigurePending>(pendingKey);
+    const operationId = String(c.operationId || "");
+    const caller =
+      p && !p.bootstrap && typeof p.hash === "string"
+        ? this.getStored<Session>("session:" + p.hash)
+        : null;
+    if (
+      !pending ||
+      !operationId ||
+      pending.operationId !== operationId ||
+      !caller ||
+      caller.purpose !== "agent" ||
+      caller.deviceGrantId !== pending.grantId ||
+      caller.tenant !== p.tenant
+    )
+      throw new HttpError(409, "configure_operation_conflict");
+    const recordKey = "secret-save:" + operationId;
+    const record = this.getStored<SecretSaveRecord>(recordKey);
+    if (record?.status === "in_progress")
+      this.put(recordKey, { ...record, status: "unknown" });
+    this.releaseSecretSaveLock(pending.connectionId, operationId);
+    this.remove(pendingKey);
+    this.configureAudit({
+      event: "configure_alias_failed",
+      via: "CLI login " + pending.grantId,
+      alias,
+      outcome: "unknown",
+    });
+    return { status: "aborted" };
   }
   private createConfiguredAlias(
     candidate: SecretPolicy,
@@ -4394,8 +4612,9 @@ export class AuthorityKernel {
   }
   /**
    * Delete minted child tokens that reached their expiry without a revoke. Cloudflare already
-   * refuses them after `expires_on`; this removes them from the account. A failure leaves the
-   * record for the next alarm.
+   * refuses them after `expires_on`; this removes them from the account. Oldest first; a failure
+   * leaves the record for the next alarm, and a record that failed RELEASE_CLEANUP_ATTEMPTS
+   * times is dropped from cleanup with an audit entry so it cannot block the queue for ever.
    */
   private async cleanupReleasedCredentials() {
     const at = now();
@@ -4404,10 +4623,13 @@ export class AuthorityKernel {
         "SELECT key, value FROM records WHERE key LIKE 'release:%'",
       )
       .toArray()
-      .map(({ key, value }) => ({
-        key,
-        record: JSON.parse(value) as ReleaseRecord,
-      }))
+      .flatMap(({ key, value }) => {
+        try {
+          return [{ key, record: JSON.parse(value) as ReleaseRecord }];
+        } catch {
+          return [];
+        }
+      })
       .filter(
         ({ record }) =>
           record.kind === "cloudflare-mint" &&
@@ -4415,40 +4637,78 @@ export class AuthorityKernel {
           !!record.childTokenId &&
           record.expiresAt <= at,
       )
-      .slice(0, 20);
+      .sort((a, b) => a.record.expiresAt - b.record.expiresAt)
+      .slice(0, RELEASE_CLEANUP_BATCH);
     for (const { key, record } of due) {
-      const target = this.releaseParent(record);
-      let outcome: "deleted" | "gone" | "unavailable" = "unavailable";
-      if (target) {
+      try {
+        await this.cleanupReleasedCredential(key, record);
+      } catch {
+        // One record must never stop the others, nor the expired-record purge after this.
         try {
-          const parent = await resolveSecret(
-            this.instanceName || "default",
-            target.policy,
-            target.vault as never,
-            this.env,
-            target.connection || undefined,
-          );
-          outcome = await deleteCloudflareToken(
-            parent,
-            record.accountId!,
-            record.childTokenId!,
-          );
+          this.noteCleanupFailure(key);
         } catch {
-          outcome = "unavailable";
+          /* The next alarm retries. */
         }
       }
-      if (outcome === "unavailable" && target) continue;
-      this.storage.transactionSync(() => {
-        const current = this.getStored<ReleaseRecord>(key);
-        if (current?.status !== "issued") return;
-        this.put(key, { ...current, status: "expired_cleaned" }, now() + 86400);
-        this.releaseAudit(
-          target ? "credential_cleanup" : "credential_cleanup_unverified",
-          key.slice("release:".length),
-          current,
-        );
-      });
     }
+  }
+  private async cleanupReleasedCredential(key: string, record: ReleaseRecord) {
+    const target = this.releaseParent(record);
+    let outcome: "deleted" | "gone" | "unavailable" = "unavailable";
+    if (target) {
+      const parent = await resolveSecret(
+        this.instanceName || "default",
+        target.policy,
+        target.vault as never,
+        this.env,
+        target.connection || undefined,
+      );
+      outcome = await deleteCloudflareToken(
+        parent,
+        record.accountId!,
+        record.childTokenId!,
+      );
+    }
+    if (outcome === "unavailable" && target) {
+      this.noteCleanupFailure(key);
+      return;
+    }
+    this.storage.transactionSync(() => {
+      const current = this.getStored<ReleaseRecord>(key);
+      if (current?.status !== "issued") return;
+      this.put(key, { ...current, status: "expired_cleaned" }, now() + 86400);
+      this.releaseAudit(
+        target ? "credential_cleanup" : "credential_cleanup_unverified",
+        key.slice("release:".length),
+        current,
+      );
+    });
+  }
+  /** Count one failed cleanup; give up on the record after RELEASE_CLEANUP_ATTEMPTS. */
+  private noteCleanupFailure(key: string) {
+    this.storage.transactionSync(() => {
+      const current = this.getStored<ReleaseRecord>(key);
+      if (current?.status !== "issued") return;
+      const attempts = (current.cleanupAttempts || 0) + 1;
+      if (attempts < RELEASE_CLEANUP_ATTEMPTS) {
+        this.put(
+          key,
+          { ...current, cleanupAttempts: attempts },
+          current.expiresAt + RELEASE_RETENTION,
+        );
+        return;
+      }
+      this.put(
+        key,
+        { ...current, status: "cleanup_abandoned", cleanupAttempts: attempts },
+        now() + 86400,
+      );
+      this.releaseAudit(
+        "credential_cleanup_abandoned",
+        key.slice("release:".length),
+        current,
+      );
+    });
   }
   private configuredConnector(id: string, redirect: string) {
     const client = oauthClient(this.env, id);
@@ -4721,7 +4981,12 @@ export class AuthorityKernel {
       .exec<{
         key: string;
         value: string;
-      }>("SELECT key, value FROM records WHERE substr(key, 1, ?) = ? AND (expires IS NULL OR expires > ?)", prefix.length, prefix, now())
+      }>(
+        "SELECT key, value FROM records WHERE substr(key, 1, ?) = ? AND (expires IS NULL OR expires > ?)",
+        prefix.length,
+        prefix,
+        now(),
+      )
       .toArray();
     for (const { key, value } of approvals) {
       const id = JSON.parse(value) as string;
@@ -5158,8 +5423,14 @@ export class AuthorityKernel {
     if (
       !this.get("account:tombstone") &&
       this.get("account:status") !== "deleted"
-    )
-      await this.cleanupReleasedCredentials();
+    ) {
+      try {
+        await this.cleanupReleasedCredentials();
+      } catch {
+        // The expired-record purge below must still run.
+        console.error("release_cleanup_failed");
+      }
+    }
     this.storage.exec(
       "DELETE FROM records WHERE key IN (SELECT key FROM records WHERE expires <= ? LIMIT 500)",
       now(),

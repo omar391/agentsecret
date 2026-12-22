@@ -718,6 +718,16 @@ async function agentJson(
   return { principal, input };
 }
 
+/** Configure requests one account may make per minute, on top of the creation caps. */
+const CONFIGURE_RATE_PER_MINUTE = 20;
+async function configureRate(principal: Principal, env: Env) {
+  await authority(env, principal.tenant, {
+    op: "rate",
+    key: "configure:" + principal.tenant,
+    limit: CONFIGURE_RATE_PER_MINUTE,
+  });
+}
+
 /**
  * POST /api/agent/configure/vault-connections: link a new vault from a `secrets:configure` CLI
  * login. Bitwarden Secrets Manager access tokens are sealed exactly as the dashboard seals them;
@@ -732,6 +742,7 @@ async function configureVaultConnect(
     env,
     "invalid_vault_connection",
   );
+  await configureRate(principal, env);
   const keys = Object.keys(input).sort().join(",");
   let config;
   if (input.provider === "bitwarden-sm" && keys === "name,provider,token")
@@ -796,6 +807,7 @@ async function configureAlias(request: Request, env: Env): Promise<Response> {
     env,
     "invalid_configure_request",
   );
+  await configureRate(principal, env);
   if (Object.keys(input).some((key) => !CONFIGURE_ALIAS_KEYS.has(key)))
     throw new HttpError(400, "invalid_configure_request");
   const byItem = typeof input.item === "string";

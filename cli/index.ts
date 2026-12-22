@@ -626,7 +626,10 @@ async function login(
   console.error(
     "Authenticated. Signing key stored by the operating system; session metadata is private to this user.",
   );
-  if (configureAccess && !String(data.scope || "").includes("secrets:configure"))
+  if (
+    configureAccess &&
+    !String(data.scope || "").includes("secrets:configure")
+  )
     console.error(
       "The owner did not grant configure access; this login cannot create aliases or vault links.",
     );
@@ -1046,7 +1049,9 @@ async function serviceAccountBindingForAlias(
     connectionId: record.connectionId,
     connectionRevision: record.revision as number,
     providerMode: record.provider as
-      "bitwarden-password-manager" | "lastpass" | "onepassword-service-account",
+      | "bitwarden-password-manager"
+      | "lastpass"
+      | "onepassword-service-account",
   };
 }
 
@@ -1574,7 +1579,9 @@ async function companionBindingForAlias(
   session: Awaited<ReturnType<typeof credentials>>,
   alias: string,
   expectedMode:
-    "bitwarden-password-manager" | "onepassword-service-account" | "lastpass",
+    | "bitwarden-password-manager"
+    | "onepassword-service-account"
+    | "lastpass",
 ): Promise<{
   binding: ProviderCredentialBinding;
   read: boolean;
@@ -1774,7 +1781,9 @@ async function localCompanionResponse(
   request: unknown,
   remoteResponse: unknown,
   expectedMode:
-    "bitwarden-password-manager" | "onepassword-service-account" | "lastpass",
+    | "bitwarden-password-manager"
+    | "onepassword-service-account"
+    | "lastpass",
   consume?: (value: string) => Promise<void>,
 ): Promise<string | null> {
   if (
@@ -2173,7 +2182,12 @@ async function readSecretInput(): Promise<string> {
   const decoder = new StringDecoder("utf8");
   let value = "";
   let escapeState:
-    "none" | "introducer" | "csi" | "ss3" | "osc" | "osc_escape" = "none";
+    | "none"
+    | "introducer"
+    | "csi"
+    | "ss3"
+    | "osc"
+    | "osc_escape" = "none";
   let escapeSequence = "";
   let bracketedPaste = false;
   process.stderr.write("\u001b[?2004hSecret value (hidden): ");
@@ -2320,9 +2334,11 @@ async function configureResponse(response: Response) {
   return data;
 }
 async function vaultConnectCommand() {
-  onlyFlags(1, ["provider", "name", "server", "value-fd", "vault-id"], [
-    "token-stdin",
-  ]);
+  onlyFlags(
+    1,
+    ["provider", "name", "server", "value-fd", "vault-id"],
+    ["token-stdin"],
+  );
   const provider = option("provider");
   const name = option("name") || "";
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(name))
@@ -2478,17 +2494,30 @@ async function credentialCommand() {
   }
   const fail = (code: 3 | 4 | 5, detail: string) => {
     if (file) discardCredentialFile(file);
-    if (sub === "revoke") credentialResult({ status: "unavailable" }, 5, detail);
+    if (sub === "revoke")
+      credentialResult({ status: "unavailable" }, 5, detail);
     else if (sub === "status" && code === 3)
       credentialResult({ status: "not_configured" }, 3);
     else credentialResult({ status: CREDENTIAL_STATUS[code] }, code, detail);
   };
+  let server: string;
+  try {
+    server = serverOrigin(
+      option("server") || process.env.AGENTSECRET_SERVER || "",
+    );
+  } catch {
+    // A missing or unusable server origin is a job configuration error, not an outage.
+    if (file) discardCredentialFile(file);
+    credentialResult(
+      { status: "refused" },
+      4,
+      "Pass --server or set AGENTSECRET_SERVER to the broker HTTPS origin.",
+    );
+    return;
+  }
   let session;
   try {
-    session = await ci(
-      serverOrigin(option("server") || process.env.AGENTSECRET_SERVER || ""),
-      "secrets:release",
-    );
+    session = await ci(server, "secrets:release");
   } catch (error) {
     if (error instanceof WorkloadExchangeError)
       fail(releaseExitCode(error.status, error.code), error.message);
@@ -2527,7 +2556,12 @@ async function credentialCommand() {
     return;
   }
   if (sub === "revoke") {
-    if (data?.status === "revoked" || data?.status === "gone")
+    // not_revocable is final, not a failure: a static value lives until the owner rotates it.
+    if (
+      data?.status === "revoked" ||
+      data?.status === "gone" ||
+      data?.status === "not_revocable"
+    )
       credentialResult({ status: data.status }, 0);
     else fail(5, "Unexpected broker response.");
     return;
@@ -2551,14 +2585,23 @@ async function credentialCommand() {
     writeCredentialFile(file!, value);
   } catch {
     discardCredentialFile({ fd: -1, path: file!.path });
-    // Do not leave a live credential nobody holds.
-    await broker("/api/agent/credentials/revoke", { credentialId }, session)
-      .then((revoked) => revoked.body?.cancel())
+    // Do not leave a live credential nobody holds. A static value cannot be ended early.
+    const revoked = await broker(
+      "/api/agent/credentials/revoke",
+      { credentialId },
+      session,
+    )
+      .then((res) => res.json() as Promise<{ status?: unknown }>)
+      .then((body) => body?.status)
       .catch(() => undefined);
     credentialResult(
       { status: "unavailable" },
       5,
-      "The credential file could not be written; the credential was revoked.",
+      revoked === "revoked" || revoked === "gone"
+        ? "The credential file could not be written; the credential was revoked."
+        : revoked === "not_revocable"
+          ? "The credential file could not be written; the static value stays valid until rotated."
+          : "The credential file could not be written; revoking the credential failed.",
     );
     return;
   }
@@ -2567,7 +2610,7 @@ async function credentialCommand() {
 async function main() {
   if (command === "help" || command === "--help" || command === "-h") {
     console.log(
-      "agentsecret login --server <HTTPS origin> [--device] [--write] [--configure] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin] [--workload] [--status-only]\n--workload exchanges a fresh OIDC assertion and implies --status-only. Status output contains only status (null if unavailable) and ok.\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nagentsecret vault connect --provider bitwarden-sm|onepassword-sa --name <n> (--token-stdin | --vault-id <id>)   # needs a --configure login; token from stdin or --value-fd only\nagentsecret alias create --alias NAME --domain D --method GET[,HEAD] --path <pattern> [--path ...] --inject bearer|header:<H>|basic[:user] --vault <name> (--item <ref> | --new-value-stdin) [--title <t>]   # create-only, within the owner's configure limits\nagentsecret credential issue|revoke|status --workload (--alias <ALIAS> [--out-file <new path>] | --id crd_...)   # CI release: one JSON line; exit 0 ok, 3 not configured, 4 refused, 5 unavailable\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
+      "agentsecret login --server <HTTPS origin> [--device] [--write] [--configure] [--tenant <id>] [--aliases A,B]\nagentsecret ensure [--server <HTTPS origin>] [--device]   # enroll if needed, then verify the broker accepts the session\nagentsecret status [--remote [--alias <alias>]]   # with --alias, also check current policy/connection and declared read capability\nagentsecret request --alias <alias> --url <HTTPS URL> [--method POST] [--data JSON | --stdin] [--workload] [--status-only]\n--workload exchanges a fresh OIDC assertion and implies --status-only. Status output contains only status (null if unavailable) and ok.\n--stdin reads bounded JSON {headers?, body?}; caller headers are filtered and protected auth/transport headers are refused.\nagentsecret secrets list   # list authorized aliases, destination/method policy, credential sink, and scoped owner write grants\nagentsecret secrets find --alias <alias> [--store <store>] [--reference <ref> | --binding <JSON> [--inputs <JSON>] | --title <owner-pinned-title> | --login-lookup <JSON>] [--optional]   # selectors must match the alias owner's current binding\nsecret_ref binding: {secret_ref:{type?:secret_ref, store?, object_id, field_path?}}; input form uses {secret_ref_input:<name>} plus --inputs containing only that named ref; onepassword-connect maps an exact object ID and /fields/<field-id>/value JSON Pointer to its owner-bound Connect reference; named_secret and login_lookup support direct or named-input owner-pinned Connect locators; env_var is local-only and rejected locally; BWP, 1Password service-account, and LastPass exact references use the local companion only after cloud authorization; unsupported companion selectors remain unavailable; BWS refs require UUIDs\nlogin-lookup JSON: kind=login_lookup, title, username, unique uris[], fieldId, optional fieldPath\nagentsecret secrets save --alias <alias> --title <title>   # hidden terminal input; requires --write approval\nagentsecret secrets update --alias <alias> --reference <ref>   # hidden terminal input; exact owner-bound ref only\nagentsecret secrets ensure --alias <alias> --reference <ref>   # owner enters value in dashboard; comparison stays private\nagentsecret secrets delete --alias <alias> --reference <ref>   # exact owner-pinned field; interactive confirmation required\nUse --new-operation only after checking the vault for an unresolved write.\nagentsecret mcp [--server <origin>]   # authenticated stdio bridge with exact local BWP/1Password service-account/LastPass read fallbacks\nagentsecret logout [--remote]   # --remote revokes this agent session before clearing local state\nagentsecret vault connect --provider bitwarden-sm|onepassword-sa --name <n> (--token-stdin | --vault-id <id>)   # needs a --configure login; token from stdin or --value-fd only\nagentsecret alias create --alias NAME --domain D --method GET[,HEAD] --path <pattern> [--path ...] --inject bearer|header:<H>|basic[:user] --vault <name> (--item <ref> | --new-value-stdin) [--title <t>]   # create-only, within the owner's configure limits\nagentsecret credential issue --workload --alias <ALIAS> --out-file <new path>   # CI release: value only in that new 0600 file\nagentsecret credential status --workload --alias <ALIAS>\nagentsecret credential revoke --workload --id crd_...   # revoked|gone; a static value answers not_revocable (lives until rotated)\ncredential commands print one JSON line; exit 0 ok, 3 not configured, 4 refused, 5 unavailable\nCI: set AGENTSECRET_SERVER and configure workload identity. Keys stay in memory.\nStrict mode does not inject vault credentials into native commands.",
     );
     console.log(
       "agentsecret secrets fulfill --request-id <id>   # complete an existing pending service-account request locally; hidden value prompt",

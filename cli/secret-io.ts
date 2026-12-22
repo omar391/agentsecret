@@ -42,6 +42,9 @@ function decodeValue(bytes: Buffer): string {
   return text;
 }
 
+const FD_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const FD_WAIT_MS = 10;
+
 /** Read a whole value from an inherited, non-terminal file descriptor. */
 export function readSecretFd(fd: number): string {
   if (!Number.isSafeInteger(fd) || fd < 3)
@@ -60,7 +63,11 @@ export function readSecretFd(fd: number): string {
     try {
       read = readSync(fd, buffer, 0, buffer.length, null);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EAGAIN") continue;
+      if ((error as NodeJS.ErrnoException).code === "EAGAIN") {
+        // A non-blocking descriptor with nothing yet: sleep briefly instead of spinning.
+        Atomics.wait(FD_WAIT, 0, 0, FD_WAIT_MS);
+        continue;
+      }
       throw new SecretInputError("The value descriptor could not be read.");
     }
     if (read === 0) break;
@@ -179,22 +186,24 @@ export function discardCredentialFile(file: { fd: number; path: string }) {
 const NOT_CONFIGURED = new Set([
   "release_trust_not_configured",
   "release_not_configured",
+]);
+/**
+ * Environment problems, not a missing release: the broker's trust configuration is unreadable,
+ * or this job has no CI identity assertion. Retrying (or fixing the job) can succeed.
+ */
+const UNAVAILABLE = new Set([
   "workload_trust_unconfigured",
   "no_workload_assertion",
 ]);
 
 /**
  * Deterministic exit code for a failed release step: 3 not configured, 4 refused, 5 unavailable
- * (network, timeout, 429 or any 5xx other than the not-configured ones).
+ * (network, timeout, 429, any 5xx, a broker without readable trust rules, or no CI assertion).
  */
 export function releaseExitCode(status?: number, code?: string): 3 | 4 | 5 {
   if (code && NOT_CONFIGURED.has(code)) return 3;
-  if (
-    status === undefined ||
-    status >= 500 ||
-    status === 429 ||
-    status === 408
-  )
+  if (code && UNAVAILABLE.has(code)) return 5;
+  if (status === undefined || status >= 500 || status === 429 || status === 408)
     return 5;
   return 4;
 }
