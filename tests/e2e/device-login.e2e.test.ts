@@ -137,10 +137,10 @@ test("browser device approval signs the packaged CLI in, and a wrong tenant is r
     return { url, exit, kill: () => child.kill(), output: () => out };
   };
 
-  // A device code created for another tenant cannot be reviewed from this account: invalid_grant.
+  // A device code created for another tenant cannot be reviewed from this account; the page names the right --tenant.
   const wrong = login("default");
   await page.goto(await wrong.url);
-  assert.match(await page.content(), /invalid_grant/);
+  assert.match(await page.content(), /Wrong account for this device code/);
   wrong.kill();
 
   // The matching tenant shows the review form; approving signs the CLI in.
