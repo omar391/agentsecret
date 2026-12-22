@@ -33,6 +33,7 @@ import {
   DEVICE_CLIENT_ID,
   DEVICE_GRANT_IDLE_TTL,
   type DeviceGrant,
+  type DeviceRefreshRecord,
 } from "../security/device-grants";
 import {
   externalClientName,
@@ -1169,9 +1170,10 @@ export class AuthorityKernel {
         this.control(p);
         if (c.hash) {
           const revoked = this.getStored<Session>("session:" + String(c.hash));
-          // Revoking an owner browser session also ends CLI logins approved under it (or under
-          // one of its rotations), even though those logins outlive its expiry.
-          if (revoked?.purpose === "control")
+          // Revoking an owner browser session also ends CLI logins approved under any rotation
+          // of it, even though those logins outlive its expiry. A record already purged can
+          // still match a family by digest.
+          if (!revoked || revoked.purpose === "control")
             this.revokeDeviceGrantsApprovedUnder(String(c.hash));
           this.remove("session:" + String(c.hash));
           if (revoked?.deviceGrantId)
@@ -1602,6 +1604,7 @@ export class AuthorityKernel {
               policyBindings: grant.policyBindings,
               policyRevisions: this.policyRevisions(grant.aliases || []),
               approvedBy: grant.parent!,
+              approvedRoot: this.rotationChain(grant.parent!).at(-1),
               createdAt: at,
               lastUsedAt: at,
               rotationCount: 0,
@@ -1628,7 +1631,11 @@ export class AuthorityKernel {
           this.put("device-grant:" + session.deviceGrantId, family, family.exp);
           this.put(
             "device-refresh:" + String(c.nextRefreshHash),
-            { grantId: session.deviceGrantId, rotated: false },
+            {
+              grantId: session.deviceGrantId,
+              rotated: false,
+              sessionHash: String(c.tokenHash),
+            } satisfies DeviceRefreshRecord,
             family.exp,
           );
         }
@@ -1702,7 +1709,7 @@ export class AuthorityKernel {
       }
       case "rotate_device_refresh": {
         const key = "device-refresh:" + String(c.refreshHash);
-        const token = this.get<{ grantId: string; rotated: boolean }>(key);
+        const token = this.get<DeviceRefreshRecord>(key);
         const family = token && this.deviceGrant(token.grantId);
         const proof = c.proof as Proof | undefined;
         if (
@@ -1714,13 +1721,33 @@ export class AuthorityKernel {
           proof.jkt !== family.jkt
         )
           throw new HttpError(400, "invalid_grant");
-        if (token.rotated) {
-          // Reuse of a spent refresh token by the bound key: end the whole login.
-          this.remove("device-grant:" + token.grantId);
-          // A thrown error would roll back revocation along with the failed exchange.
-          return null;
-        }
+        // A replayed refresh request (same proof) is refused before anything is decided, so a
+        // captured request can neither renew the login nor revoke it.
         this.replay(proof);
+        if (token.rotated) {
+          const successorKey = token.successorHash
+            ? "device-refresh:" + token.successorHash
+            : undefined;
+          const successor =
+            successorKey && this.get<DeviceRefreshRecord>(successorKey);
+          if (
+            !successor ||
+            successor.grantId !== token.grantId ||
+            successor.rotated
+          ) {
+            // Reuse of an older spent token, or of one whose successor was already redeemed:
+            // end the whole login. A thrown error would roll back the revocation along with the
+            // failed exchange, so report it as a refused exchange instead.
+            this.remove("device-grant:" + token.grantId);
+            return null;
+          }
+          // The latest spent token, presented by the bound key while its successor was never
+          // used: the response to the previous refresh was lost. Retire the unused successor and
+          // its access token, and issue a fresh pair instead of ending the login.
+          this.remove(successorKey!);
+          if (successor.sessionHash)
+            this.remove("session:" + successor.sessionHash);
+        }
         const at = now();
         const renewed: DeviceGrant = {
           ...family,
@@ -1728,8 +1755,17 @@ export class AuthorityKernel {
           lastUsedAt: at,
           rotationCount: (family.rotationCount || 0) + 1,
         };
-        // Keep the spent token until the renewed deadline so a later reuse is still detected.
-        this.put(key, { ...token, rotated: true }, renewed.exp);
+        // Keep the spent token until the renewed deadline so a later reuse is still detected,
+        // and remember its successor so a lost response can be told apart from reuse.
+        this.put(
+          key,
+          {
+            ...token,
+            rotated: true,
+            successorHash: String(c.nextRefreshHash),
+          } satisfies DeviceRefreshRecord,
+          renewed.exp,
+        );
         this.put("device-grant:" + token.grantId, renewed, renewed.exp);
         return this.issueDeviceSession(
           token.grantId,
@@ -1862,6 +1898,10 @@ export class AuthorityKernel {
                   callbackOrigin: new URL(grant.redirectUri).origin,
                 },
               }),
+            // A rolling CLI login's approvals are shared by its sessions and last as long as it.
+            ...(this.get<string>("device-proxy-grant:" + approval.grantId) && {
+              cliLogin: true,
+            }),
             policy,
           };
         }
@@ -3819,7 +3859,25 @@ export class AuthorityKernel {
       ? family
       : null;
   }
-  private revokeDeviceGrantsApprovedUnder(ancestor: string) {
+  /**
+   * The digest and its rotation ancestors, newest first; the last entry is the rotation root
+   * (the digest the browser session was first signed in with), as decide_connector_approval
+   * computes it. Retained (superseded or expired) records are followed too.
+   */
+  private rotationChain(hash: string): string[] {
+    const chain = [hash];
+    let current = this.getStored<Session>("session:" + hash);
+    while (current?.parent && chain.length < 256) {
+      if (chain.includes(current.parent)) break;
+      chain.push(current.parent);
+      current = this.getStored<Session>("session:" + current.parent);
+    }
+    return chain;
+  }
+  private revokeDeviceGrantsApprovedUnder(revokedHash: string) {
+    // Revoking any rotation of the approving browser session ends the family: its rotation root
+    // is shared by every older and newer digest of that sign-in.
+    const chain = new Set(this.rotationChain(revokedHash));
     const families = this.storage
       .exec<{ key: string; value: string }>(
         "SELECT key, value FROM records WHERE key LIKE 'device-grant:%'",
@@ -3827,6 +3885,15 @@ export class AuthorityKernel {
       .toArray();
     for (const { key, value } of families) {
       const family = JSON.parse(value) as DeviceGrant;
+      if (
+        (family.approvedRoot && chain.has(family.approvedRoot)) ||
+        chain.has(family.approvedBy)
+      ) {
+        this.remove(key);
+        continue;
+      }
+      // Families recorded before the rotation root: walk up from the approving digest.
+      const ancestor = revokedHash;
       const seen = new Set<string>();
       let current: string | undefined = family.approvedBy;
       while (current && !seen.has(current) && seen.size < 256) {
@@ -3880,7 +3947,11 @@ export class AuthorityKernel {
     this.put("session:" + tokenHash, session, session.exp);
     this.put(
       "device-refresh:" + nextRefreshHash,
-      { grantId, rotated: false },
+      {
+        grantId,
+        rotated: false,
+        sessionHash: tokenHash,
+      } satisfies DeviceRefreshRecord,
       family.exp,
     );
     if (family.proxyGrantId)

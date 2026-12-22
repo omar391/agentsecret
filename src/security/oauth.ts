@@ -312,10 +312,16 @@ export async function authorize(
       url.searchParams.get("aliases") || showing.map((p) => p.alias).join(",");
     const reviewTerms =
       "Review each alias, destination, method, credential sink, and vault connection.";
+    // Mirrors the authority's redeem: only a CLI login approved from a customer browser session
+    // becomes a rolling family; a bootstrap approval stays a one-hour session.
+    const rolling =
+      clientId === DEVICE_CLIENT_ID &&
+      !principal.bootstrap &&
+      principal.purpose === "control";
     const terms = connector
       ? `</p><p>Bearer connector access lasts up to 30 days. It can list selected aliases and send requests within their policies after first-use approval. You can revoke it in the dashboard or through the connector grants API.</p><p>${reviewTerms}`
-      : clientId === DEVICE_CLIENT_ID
-        ? ` Access tokens last up to one hour and renew while the CLI is in use; the login ends after ${DEVICE_GRANT_IDLE_TTL / 86400} idle days, when you log out, or when you revoke it in the dashboard.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`
+      : rolling
+        ? ` ${ROLLING_LOGIN_TERMS}</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`
         : ` Expires within one hour and no later than this sign-in session.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`;
     const clientName = externalClient?.name || client?.name || clientId;
     const verification = externalClient ? "<p>Unverified client</p>" : "";
@@ -532,6 +538,9 @@ export async function token(request: Request, env: Env): Promise<Response> {
   });
 }
 
+/** Consent wording for a rolling CLI login (browser loopback and device code). */
+const ROLLING_LOGIN_TERMS = `Access tokens last up to one hour and renew while the CLI is in use; the login ends after ${DEVICE_GRANT_IDLE_TTL / 86400} idle days, when you log out, or when you revoke it in the dashboard. First-use approvals you give for this CLI login last for this CLI login.`;
+
 async function deviceRefresh(
   request: Request,
   env: Env,
@@ -568,8 +577,19 @@ async function deviceRefresh(
       nextRefreshHash: await hash(refreshToken),
     });
   } catch (error) {
-    if (error instanceof HttpError && [401, 403, 410].includes(error.status))
+    // Only the authority's own verdict on the login ends it on the client. Anything else
+    // (a suspended account, an expired or replayed proof, an unavailable service) is passed
+    // through so the CLI keeps its local session and reports the error.
+    if (
+      error instanceof HttpError &&
+      (error.code === "invalid_grant" || error.code === "invalid_token")
+    )
       throw new HttpError(400, "invalid_grant");
+    if (
+      error instanceof HttpError &&
+      (error.code === "invalid_dpop_proof" || error.code === "replayed_proof")
+    )
+      throw new HttpError(400, "invalid_dpop_proof");
     throw error;
   }
   if (!issued) throw new HttpError(400, "invalid_grant");
@@ -696,21 +716,28 @@ export async function connectorReview(
         : "<h1>Connector request denied</h1>",
     );
   }
-  const { approval, clientName, unverifiedClient, policy, consentId } =
-    await authority<{
-      approval: ConnectorApproval;
-      clientName: string;
-      unverifiedClient?: { id: string; callbackOrigin: string };
-      policy: SecretPolicy;
-      consentId: string | null;
-    }>(env, principal.tenant, {
-      op: "review_connector_approval",
-      principal,
-      id,
-    });
+  const {
+    approval,
+    clientName,
+    unverifiedClient,
+    policy,
+    consentId,
+    cliLogin,
+  } = await authority<{
+    approval: ConnectorApproval;
+    clientName: string;
+    unverifiedClient?: { id: string; callbackOrigin: string };
+    policy: SecretPolicy;
+    consentId: string | null;
+    cliLogin?: boolean;
+  }>(env, principal.tenant, {
+    op: "review_connector_approval",
+    principal,
+    id,
+  });
   const form =
     approval.status === "pending"
-      ? `<p>Approval applies to this alias for the current policy revision. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}. Path rules (! excludes): ${escape(policy.pathPatterns?.join(", ") || "all paths")}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
+      ? `<p>Approval applies to this alias for the current policy revision${cliLogin ? " and lasts for this CLI login" : ""}. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}. Path rules (! excludes): ${escape(policy.pathPatterns?.join(", ") || "all paths")}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
       : `<p>This connector request was ${approval.status}.</p>`;
   return html(
     `<h1>Review connector request</h1><ul><li>Client <strong>${escape(clientName)}</strong></li>${unverifiedClient ? `<li>Unverified client. Client ID: ${escape(unverifiedClient.id)}. Callback origin: ${escape(unverifiedClient.callbackOrigin)}</li>` : ""}<li>Alias <strong>${escape(approval.alias)}</strong></li><li>Destination <strong>${escape(approval.origin)}</strong></li><li>Method <strong>${escape(approval.method)}</strong></li><li>Credential sink <strong>${escape(credentialSink(policy, true))}</strong></li></ul>${form}`,
@@ -832,6 +859,16 @@ export async function deviceReview(
   const userCode = url.searchParams.get("code") || "";
   if (!/^[A-Z0-9_-]{12}$/.test(userCode))
     throw new HttpError(400, "invalid_user_code");
+  // The verification link names the account the device code was requested for. A code started
+  // for another account (for example the CLI's "default" when --tenant was omitted) can never be
+  // found in this one, so say so instead of answering with invalid_grant.
+  const requestedTenant = url.searchParams.get("tenant");
+  if (requestedTenant !== null && requestedTenant !== session.tenant) {
+    const page = html(
+      `<h1>Wrong account for this device code</h1><p>This code was requested for account ${escape(requestedTenant.slice(0, 80))}, not the account you are signed in to. Start the login again with <code>agentsecret login --device --tenant ${escape(session.tenant)}</code>.</p>`,
+    );
+    return new Response(page.body, { status: 400, headers: page.headers });
+  }
   const consentId = random(24);
   const reviewed = await authority<any>(env, session.tenant, {
     op: "device_review",
@@ -861,6 +898,15 @@ export async function deviceReview(
   const selectableAliases = reviewed.policies
     .map((policy: SecretPolicy) => policy.alias)
     .filter((alias: string) => (reviewed.grant.aliases || []).includes(alias));
-  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}. Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p><p>The login renews while the CLI is in use and ends after ${DEVICE_GRANT_IDLE_TTL / 86400} idle days, when you log out, or when you revoke it in the dashboard.</p><ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label><button>Approve selected access</button></form>`;
+  // Mirrors the authority's redeem: a CLI login approved from a customer browser session is a
+  // rolling family; anything else ends with its first access token.
+  const rolling =
+    reviewed.grant.clientId === DEVICE_CLIENT_ID &&
+    !session.bootstrap &&
+    session.purpose === "control";
+  const lifetime = rolling
+    ? `First access token expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`
+    : `Access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`;
+  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. ${lifetime} Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p>${rolling ? `<p>${ROLLING_LOGIN_TERMS}</p>` : ""}<ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label><button>Approve selected access</button></form>`;
   return html(form);
 }

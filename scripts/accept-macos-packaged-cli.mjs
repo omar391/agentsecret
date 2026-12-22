@@ -237,6 +237,8 @@ async function main() {
         "--server",
         base,
         "--device",
+        "--tenant",
+        "default",
         "--aliases",
         "KEYCHAIN_ACCEPTANCE",
       ],

@@ -429,59 +429,138 @@ export function completePendingSecretWrite(
   });
 }
 class SessionStateLockBusy extends Error {}
+type SessionStateLockOwner = { pid?: number; createdAt?: number };
+function readSessionStateLockOwner(): SessionStateLockOwner | undefined {
+  try {
+    return JSON.parse(
+      readFileSync(path.join(sessionStateLock, "owner"), "utf8"),
+    );
+  } catch (readError) {
+    if (
+      (readError as NodeJS.ErrnoException).code !== "ENOENT" &&
+      !(readError instanceof SyntaxError)
+    )
+      throw readError;
+    return undefined;
+  }
+}
+/**
+ * Remove a lock whose recorded owner process has exited, so a crashed CLI does not block the
+ * next one. Reclaimers serialize on a second directory and re-read the owner inside it, so a
+ * lock that another process reclaimed and re-took meanwhile is never removed.
+ */
+function reclaimDeadSessionStateLock(dead: SessionStateLockOwner): boolean {
+  const guard = sessionStateLock + ".reclaim";
+  try {
+    mkdirSync(guard, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    let info;
+    try {
+      info = lstatSync(guard);
+    } catch (probeError) {
+      if ((probeError as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw probeError;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory())
+      throw new Error("Refusing unsafe local session lock.");
+    if (Date.now() - info.mtimeMs > 30_000)
+      throw new Error(
+        "Local session lock may be stale; remove " +
+          guard +
+          " and " +
+          sessionStateLock +
+          " after confirming no AgentSecret CLI is running.",
+      );
+    return false;
+  }
+  try {
+    const owner = readSessionStateLockOwner();
+    if (owner?.pid !== dead.pid || owner?.createdAt !== dead.createdAt)
+      return false;
+    rmSync(sessionStateLock, { recursive: true, force: true });
+    return true;
+  } finally {
+    rmSync(guard, { recursive: true, force: true });
+  }
+}
 function acquireSessionStateLock() {
   if (existsSync(folder) && lstatSync(folder).isSymbolicLink())
     throw new Error("Refusing symlinked credential directory.");
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   chmodSync(folder, 0o700);
-  try {
-    mkdirSync(sessionStateLock, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      const info = lstatSync(sessionStateLock);
-      if (info.isSymbolicLink() || !info.isDirectory())
-        throw new Error("Refusing unsafe local session lock.");
-      let owner: { pid?: number; createdAt?: number } | undefined;
-      try {
-        owner = JSON.parse(
-          readFileSync(path.join(sessionStateLock, "owner"), "utf8"),
-        );
-      } catch (readError) {
-        if (
-          (readError as NodeJS.ErrnoException).code !== "ENOENT" &&
-          !(readError instanceof SyntaxError)
-        )
-          throw readError;
-      }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      mkdirSync(sessionStateLock, { mode: 0o700 });
+      break;
+    } catch (error) {
       if (
-        owner &&
-        Number.isSafeInteger(owner.pid) &&
-        Number.isSafeInteger(owner.createdAt) &&
-        Date.now() - owner.createdAt! > 30_000
+        (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+        attempt > 0 ||
+        !reclaimableSessionStateLock()
       ) {
-        try {
-          process.kill(owner.pid!, 0);
-        } catch (probeError) {
-          if ((probeError as NodeJS.ErrnoException).code === "ESRCH")
-            throw new Error(
-              "Local session lock is stale; remove " +
-                sessionStateLock +
-                " after confirming no AgentSecret CLI is running.",
-            );
-        }
-      } else if (!owner && Date.now() - info.mtimeMs > 30_000) {
-        throw new Error(
-          "Local session lock may be stale; remove " +
-            sessionStateLock +
-            " after confirming no AgentSecret CLI is running.",
-        );
+        throwSessionStateLockError(error);
       }
-      throw new SessionStateLockBusy(
-        "Local session state is being updated by another AgentSecret process; retry.",
-      );
     }
+  }
+  writeSessionStateLockOwner();
+}
+/** The lock exists and its recorded owner process no longer does; reclaims it if so. */
+function reclaimableSessionStateLock(): boolean {
+  let info;
+  try {
+    info = lstatSync(sessionStateLock);
+  } catch (error) {
+    // Released meanwhile: try to take it again.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
     throw error;
   }
+  if (info.isSymbolicLink() || !info.isDirectory()) return false;
+  const owner = readSessionStateLockOwner();
+  if (
+    !owner ||
+    !Number.isSafeInteger(owner.pid) ||
+    !Number.isSafeInteger(owner.createdAt) ||
+    Date.now() - owner.createdAt! <= 30_000
+  )
+    return false;
+  try {
+    process.kill(owner.pid!, 0);
+    return false;
+  } catch (probeError) {
+    if ((probeError as NodeJS.ErrnoException).code !== "ESRCH") return false;
+  }
+  return reclaimDeadSessionStateLock(owner);
+}
+function throwSessionStateLockError(error: unknown): never {
+  if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  let info;
+  try {
+    info = lstatSync(sessionStateLock);
+  } catch (probeError) {
+    if ((probeError as NodeJS.ErrnoException).code !== "ENOENT")
+      throw probeError;
+    throw new SessionStateLockBusy(
+      "Local session state is being updated by another AgentSecret process; retry.",
+    );
+  }
+  if (info.isSymbolicLink() || !info.isDirectory())
+    throw new Error("Refusing unsafe local session lock.");
+  const owner = readSessionStateLockOwner();
+  // An owner that recorded itself is either alive (busy) or dead and being reclaimed by another
+  // process (busy until it is): both are worth a retry. A lock with no owner record that stays
+  // that way is left to the user, since nothing tells whose it is.
+  if (!owner && Date.now() - info.mtimeMs > 30_000)
+    throw new Error(
+      "Local session lock may be stale; remove " +
+        sessionStateLock +
+        " after confirming no AgentSecret CLI is running.",
+    );
+  throw new SessionStateLockBusy(
+    "Local session state is being updated by another AgentSecret process; retry.",
+  );
+}
+function writeSessionStateLockOwner() {
   try {
     writeFileSync(
       path.join(sessionStateLock, "owner"),

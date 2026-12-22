@@ -32,6 +32,12 @@ export interface DeviceGrant {
    * family, but revoking it (or a rotation ancestor of it) does.
    */
   approvedBy: string;
+  /**
+   * Rotation root of that browser session (the digest it was first signed in with). Revoking
+   * any rotation of the browser session, older or newer than `approvedBy`, ends the family.
+   * Absent on families created before it was recorded.
+   */
+  approvedRoot?: string;
   /** First-use approval identity shared by every session of the family. */
   proxyGrantId?: string;
   createdAt: number;
@@ -39,4 +45,15 @@ export interface DeviceGrant {
   rotationCount: number;
   /** Idle deadline: moves to now + DEVICE_GRANT_IDLE_TTL on each refresh. */
   exp: number;
+}
+
+/** Stored under `device-refresh:<hash>` for each refresh token a family has issued. */
+export interface DeviceRefreshRecord {
+  grantId: string;
+  /** Spent: redeeming it again is reuse, unless its successor was never used (lost response). */
+  rotated: boolean;
+  /** Hash of the refresh token issued in exchange for this one, once it is spent. */
+  successorHash?: string;
+  /** Hash of the access token issued together with this refresh token. */
+  sessionHash?: string;
 }

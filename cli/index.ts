@@ -403,6 +403,24 @@ async function post(
 }
 async function login(server: string, device: boolean, writeAccess = false) {
   const existing = load();
+  // A device code is created in the account it names; the owner's approval page only finds it in
+  // their own account. The browser login needs no account: the owner's sign-in decides it.
+  const deviceTenant = device
+    ? option("tenant") ||
+      (existing?.server === server && typeof existing.tenant === "string"
+        ? existing.tenant
+        : undefined)
+    : undefined;
+  if (device && !deviceTenant)
+    throw new Error(
+      "Pass --tenant <account id>. Find it in the AgentSecret dashboard.",
+    );
+  // The device approval page offers only the aliases the device code named (the browser
+  // consent page lists every configured alias), so say so before the owner gets there.
+  if (device && !(option("aliases") || option("alias") || "").trim())
+    console.error(
+      "The approval page will offer only aliases named with --aliases A,B.",
+    );
   const reusedKey =
     existing?.server === server ? privateKey(server) : undefined;
   const keys = await signingPairForLogin(
@@ -417,7 +435,7 @@ async function login(server: string, device: boolean, writeAccess = false) {
       "/oauth/device/code",
       {
         client_id: "agentsecret-cli",
-        tenant: option("tenant") || "default",
+        tenant: deviceTenant,
         aliases: (option("aliases") || option("alias") || "")
           .split(",")
           .filter(Boolean)
@@ -2639,32 +2657,32 @@ async function main() {
     let originalSession: ReturnType<typeof load> = null;
     let localSession = "unknown";
     try {
-      let stored = load();
+      const stored = load();
       originalSession = stored;
-      if (
-        stored &&
-        validLocalSession(stored) &&
-        stored.refreshToken &&
-        stored.expiresAt <= Date.now() + REFRESH_MARGIN_MS
-      ) {
-        // An expired access token cannot revoke itself; rotate first so the revocation reaches
-        // the server and ends the whole rolling login.
-        try {
-          const refreshed = await refreshLocalSession(stored);
-          if (refreshed === "invalid_grant") {
-            stored = null;
-            originalSession = null;
-            localSession = "cleared";
-            remoteRevocation = "rejected";
-          } else if (refreshed) {
-            stored = refreshed;
-            originalSession = refreshed;
-          }
-        } catch {
-          operation.signal.throwIfAborted();
-        }
-      }
-      if (stored) {
+      if (stored && validLocalSession(stored) && stored.refreshToken) {
+        // A rolling login is ended by revoking its refresh token (RFC 7009). That needs no live
+        // access token, so it works after the access token expired and never spends a refresh.
+        localSession = "present";
+        const server = serverOrigin(stored.server);
+        const response = await fetch(server + "/oauth/revoke", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: stored.refreshToken,
+            client_id: "agentsecret-cli",
+          }),
+          redirect: "error",
+          signal: requestSignal(10000),
+        });
+        operation.signal.throwIfAborted();
+        remoteRevocation = response.ok
+          ? "revoked"
+          : response.status === 400 ||
+              response.status === 401 ||
+              response.status === 403
+            ? "rejected"
+            : "unavailable";
+      } else if (stored) {
         localSession = "present";
         if (
           typeof stored.server !== "string" ||
@@ -2709,7 +2727,7 @@ async function main() {
             remoteRevocation = "unavailable";
           }
         }
-      } else if (localSession !== "cleared") {
+      } else {
         localSession = "absent";
       }
     } catch {

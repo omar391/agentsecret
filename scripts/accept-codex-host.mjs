@@ -1011,6 +1011,8 @@ async function main() {
         "--server",
         originRef.current,
         "--device",
+        "--tenant",
+        "default",
         "--aliases",
         alias,
       ],
