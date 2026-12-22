@@ -48,6 +48,7 @@ import {
   privateKey,
   clear,
   clearIfUnchanged,
+  refreshStoredSession,
   beginPendingSecretWrite,
   completePendingSecretWrite,
   type Credentials,
@@ -324,8 +325,60 @@ function validLocalSession(value: ReturnType<typeof load>): boolean {
     !!value.accessToken &&
     typeof value.tenant === "string" &&
     Number.isSafeInteger(value.expiresAt) &&
-    value.expiresAt > 0
+    value.expiresAt > 0 &&
+    (value.refreshToken === undefined ||
+      (typeof value.refreshToken === "string" && !!value.refreshToken))
   );
+}
+/** Refresh this long before the access token expires. */
+const REFRESH_MARGIN_MS = 60_000;
+/**
+ * Rotate a rolling CLI login. Returns the refreshed (or concurrently replaced) session,
+ * "invalid_grant" when the server ended the login (the local session is then cleared), or null
+ * when the local session disappeared meanwhile. Transport failures throw.
+ */
+async function refreshLocalSession(
+  stored: Credentials,
+): Promise<Credentials | "invalid_grant" | null> {
+  const server = serverOrigin(stored.server);
+  return refreshStoredSession(stored, async (current) => {
+    const keys = await restoreSigningPair(privateKey(server));
+    const result = await post(
+      server,
+      "/oauth/token",
+      {
+        grant_type: "refresh_token",
+        client_id: "agentsecret-cli",
+        refresh_token: current.refreshToken,
+      },
+      keys,
+    );
+    if (!result.res.ok) {
+      if (result.res.status === 400 && result.data?.error === "invalid_grant")
+        return "invalid_grant";
+      throw new Error(
+        "Session refresh failed: " +
+          String(result.data?.error || result.res.status),
+      );
+    }
+    const data = result.data;
+    if (
+      typeof data?.access_token !== "string" ||
+      typeof data.refresh_token !== "string" ||
+      !data.refresh_token ||
+      !Number.isSafeInteger(data.expires_in) ||
+      data.expires_in <= 0 ||
+      referenceTenant(data.access_token, "as2") !== current.tenant
+    )
+      throw new Error("Session refresh returned an invalid session.");
+    return {
+      server: current.server,
+      tenant: current.tenant,
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresAt: Date.now() + data.expires_in * 1000,
+    };
+  });
 }
 async function post(
   server: string,
@@ -525,6 +578,9 @@ async function login(server: string, device: boolean, writeAccess = false) {
       tenant,
       accessToken: data.access_token,
       expiresAt: Date.now() + data.expires_in * 1000,
+      ...(typeof data.refresh_token === "string" && data.refresh_token
+        ? { refreshToken: data.refresh_token }
+        : {}),
     },
     reusedKey ?? (await exportJWK(keys.privateKey)),
   );
@@ -605,7 +661,7 @@ async function credentials() {
       serverOrigin(option("server") || process.env.AGENTSECRET_SERVER || ""),
     );
   if (cached && cached.expiresAt > Date.now() + 30000) return cached;
-  const stored = load();
+  let stored = load();
   if (stored && !validLocalSession(stored))
     throw new Error(
       "Local session metadata is invalid; clear it and log in again.",
@@ -613,6 +669,30 @@ async function credentials() {
   const server = serverOrigin(
     option("server") || process.env.AGENTSECRET_SERVER || stored?.server || "",
   );
+  if (
+    stored &&
+    stored.server === server &&
+    stored.refreshToken &&
+    stored.expiresAt <= Date.now() + REFRESH_MARGIN_MS
+  ) {
+    const expiring = stored;
+    try {
+      const refreshed = await refreshLocalSession(expiring);
+      if (refreshed === "invalid_grant") stored = null;
+      else if (refreshed && validLocalSession(refreshed)) stored = refreshed;
+      else {
+        stored = load();
+        if (stored && !validLocalSession(stored))
+          throw new Error(
+            "Local session metadata is invalid; clear it and log in again.",
+          );
+      }
+    } catch (error) {
+      operation.signal.throwIfAborted();
+      // A still-valid access token outlives a transient refresh failure.
+      if (expiring.expiresAt <= Date.now()) throw error;
+    }
+  }
   if (!stored || stored.server !== server || stored.expiresAt <= Date.now()) {
     if (statusOnly || !process.stdin.isTTY)
       throw new Error(
@@ -2559,8 +2639,31 @@ async function main() {
     let originalSession: ReturnType<typeof load> = null;
     let localSession = "unknown";
     try {
-      const stored = load();
+      let stored = load();
       originalSession = stored;
+      if (
+        stored &&
+        validLocalSession(stored) &&
+        stored.refreshToken &&
+        stored.expiresAt <= Date.now() + REFRESH_MARGIN_MS
+      ) {
+        // An expired access token cannot revoke itself; rotate first so the revocation reaches
+        // the server and ends the whole rolling login.
+        try {
+          const refreshed = await refreshLocalSession(stored);
+          if (refreshed === "invalid_grant") {
+            stored = null;
+            originalSession = null;
+            localSession = "cleared";
+            remoteRevocation = "rejected";
+          } else if (refreshed) {
+            stored = refreshed;
+            originalSession = refreshed;
+          }
+        } catch {
+          operation.signal.throwIfAborted();
+        }
+      }
       if (stored) {
         localSession = "present";
         if (
@@ -2606,7 +2709,7 @@ async function main() {
             remoteRevocation = "unavailable";
           }
         }
-      } else {
+      } else if (localSession !== "cleared") {
         localSession = "absent";
       }
     } catch {

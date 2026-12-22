@@ -22,6 +22,11 @@ import {
   type ConnectorApproval,
 } from "./connector";
 import {
+  DEVICE_CLIENT_ID,
+  DEVICE_GRANT_IDLE_TTL,
+  DEVICE_REFRESH_PREFIX,
+} from "./device-grants";
+import {
   externalClientName,
   externalRedirectMatches,
   isAllowedCimdId,
@@ -309,7 +314,9 @@ export async function authorize(
       "Review each alias, destination, method, credential sink, and vault connection.";
     const terms = connector
       ? `</p><p>Bearer connector access lasts up to 30 days. It can list selected aliases and send requests within their policies after first-use approval. You can revoke it in the dashboard or through the connector grants API.</p><p>${reviewTerms}`
-      : ` Expires within one hour and no later than this sign-in session.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`;
+      : clientId === DEVICE_CLIENT_ID
+        ? ` Access tokens last up to one hour and renew while the CLI is in use; the login ends after ${DEVICE_GRANT_IDLE_TTL / 86400} idle days, when you log out, or when you revoke it in the dashboard.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`
+        : ` Expires within one hour and no later than this sign-in session.</p><p>${reviewTerms} Secret write is limited to the separately approved create, update, and delete actions shown for each alias.`;
     const clientName = externalClient?.name || client?.name || clientId;
     const verification = externalClient ? "<p>Unverified client</p>" : "";
     return html(
@@ -372,6 +379,12 @@ export async function token(request: Request, env: Env): Promise<Response> {
     ["client_secret", "client_assertion", "client_assertion_type"].some(
       (field) => Object.hasOwn(input, field),
     );
+  if (
+    type === "refresh_token" &&
+    typeof input.refresh_token === "string" &&
+    input.refresh_token.startsWith(DEVICE_REFRESH_PREFIX + ".")
+  )
+    return deviceRefresh(request, env, input, origin, usesClientAuthentication);
   if (type === "refresh_token") {
     const resource = validateResource(input.resource, origin);
     if (request.headers.has("DPoP"))
@@ -481,6 +494,11 @@ export async function token(request: Request, env: Env): Promise<Response> {
   }
   if (!proof) throw new HttpError(400, "invalid_dpop_proof");
   const accessToken = reference("as2", tenant);
+  // A customer-approved CLI login becomes a rolling, DPoP-bound refresh family.
+  const refreshToken =
+    grant.clientId === DEVICE_CLIENT_ID
+      ? reference(DEVICE_REFRESH_PREFIX, tenant)
+      : undefined;
   const session: Session = {
     tenant,
     purpose: "agent",
@@ -498,14 +516,94 @@ export async function token(request: Request, env: Env): Promise<Response> {
     proof,
     tokenHash: await hash(accessToken),
     session,
+    ...(refreshToken && {
+      grantId: random(32),
+      nextRefreshHash: await hash(refreshToken),
+    }),
   });
   return json({
     access_token: accessToken,
     token_type: "DPoP",
     expires_in: issued.exp - now(),
+    ...(refreshToken &&
+      issued.deviceGrantId && { refresh_token: refreshToken }),
     scope: issued.scopes.join(" "),
     assigned_aliases: issued.aliases,
   });
+}
+
+async function deviceRefresh(
+  request: Request,
+  env: Env,
+  input: Record<string, unknown>,
+  origin: string,
+  usesClientAuthentication: boolean,
+): Promise<Response> {
+  // The CLI is a public client: its refresh token is bound to the DPoP key that redeemed the
+  // login, never to a client secret.
+  if (usesClientAuthentication) throw new HttpError(400, "invalid_client");
+  if (input.client_id !== DEVICE_CLIENT_ID)
+    throw new HttpError(400, "invalid_grant");
+  if (input.resource !== undefined && input.resource !== origin)
+    throw new HttpError(400, "invalid_target");
+  if (input.scope !== undefined) throw new HttpError(400, "invalid_scope");
+  let tenant: string;
+  try {
+    tenant = referenceTenant(input.refresh_token, DEVICE_REFRESH_PREFIX);
+  } catch {
+    throw new HttpError(400, "invalid_grant");
+  }
+  const proof = await verifyProof(request);
+  const accessToken = reference("as2", tenant);
+  const refreshToken = reference(DEVICE_REFRESH_PREFIX, tenant);
+  let issued: Session | null;
+  try {
+    issued = await authority<Session | null>(env, tenant, {
+      op: "rotate_device_refresh",
+      refreshHash: await hash(input.refresh_token as string),
+      clientId: input.client_id,
+      audience: origin,
+      proof,
+      tokenHash: await hash(accessToken),
+      nextRefreshHash: await hash(refreshToken),
+    });
+  } catch (error) {
+    if (error instanceof HttpError && [401, 403, 410].includes(error.status))
+      throw new HttpError(400, "invalid_grant");
+    throw error;
+  }
+  if (!issued) throw new HttpError(400, "invalid_grant");
+  return json({
+    access_token: accessToken,
+    token_type: "DPoP",
+    expires_in: Math.max(0, issued.exp - now()),
+    refresh_token: refreshToken,
+    scope: issued.scopes.join(" "),
+    assigned_aliases: issued.aliases,
+  });
+}
+
+export async function revokeDeviceRefreshToken(
+  env: Env,
+  origin: string,
+  input: Record<string, unknown>,
+): Promise<void> {
+  try {
+    const tenant = referenceTenant(input.token, DEVICE_REFRESH_PREFIX);
+    await authority(env, tenant, {
+      op: "revoke_device_refresh",
+      refreshHash: await hash(input.token as string),
+      clientId: input.client_id,
+      audience: origin,
+      tenant,
+    });
+  } catch (error) {
+    if (
+      !(error instanceof HttpError) ||
+      ![401, 403, 410].includes(error.status)
+    )
+      throw error;
+  }
 }
 
 async function connectorTokens(
@@ -547,6 +645,10 @@ export async function revokeConnectorToken(
     throw new HttpError(400, "invalid_request");
   if (token.startsWith(CONNECTOR_ACCESS_PREFIX + "."))
     throw new HttpError(400, "unsupported_token_type");
+  if (token.startsWith(DEVICE_REFRESH_PREFIX + ".")) {
+    await revokeDeviceRefreshToken(env, origin, input);
+    return new Response(null, { headers: { "Cache-Control": "no-store" } });
+  }
   try {
     const tenant = referenceTenant(token, CONNECTOR_REFRESH_PREFIX);
     await authority(env, tenant, {
@@ -759,6 +861,6 @@ export async function deviceReview(
   const selectableAliases = reviewed.policies
     .map((policy: SecretPolicy) => policy.alias)
     .filter((alias: string) => (reviewed.grant.aliases || []).includes(alias));
-  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}. Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p><ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label><button>Approve selected access</button></form>`;
+  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}. Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p><p>The login renews while the CLI is in use and ends after ${DEVICE_GRANT_IDLE_TTL / 86400} idle days, when you log out, or when you revoke it in the dashboard.</p><ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label><button>Approve selected access</button></form>`;
   return html(form);
 }

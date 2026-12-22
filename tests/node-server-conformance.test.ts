@@ -1831,7 +1831,9 @@ test("unflagged OAuth registrations retain origin-wide DPoP exchanges", async (t
     } = await response.json();
     assert.equal(type, "DPoP");
     assert.match(scope, /secrets:write/);
-    assert.equal(refresh, undefined);
+    // Only the first-party CLI gets a rolling, DPoP-bound login.
+    if (clientId === "agentsecret-cli") assert.match(refresh, /^dr2\./);
+    else assert.equal(refresh, undefined);
     const path = "/api/agent/status";
     const status = await f.request(path, {
       headers: {
@@ -1991,7 +1993,9 @@ test("hosted MCP connectors use Bearer only for configured MCP code exchanges an
   assert.equal(deviceToken.status, 200);
   const deviceIssued = await deviceToken.json();
   assert.equal(deviceIssued.token_type, "DPoP");
-  assert.equal(Object.hasOwn(deviceIssued, "refresh_token"), false);
+  // A CLI device login is a rolling family: its refresh token is DPoP-bound and distinct
+  // from the connector's Bearer refresh token.
+  assert.match(deviceIssued.refresh_token, /^dr2\./);
 
   const code = await f.codeParams();
   await connectorError(
@@ -3658,7 +3662,14 @@ test("DPoP first use blocks stale grants and capabilities and deduplicates recon
       assert.equal(local.status || local, error);
       assert.equal(f.sends(), 0);
       assert.equal(f.count("usage"), 0);
-      if (change !== "approval withdrawn") {
+      if (change === "expiry") {
+        // An expired access token does not end a rolling CLI login, so the login's pending
+        // review stays open for its next refreshed session.
+        const review = await f.request(pending.approval_url, {
+          headers: { Cookie: f.cookie },
+        });
+        assert.equal(review.status, 200);
+      } else if (change !== "approval withdrawn") {
         await connectorError(
           await f.request(pending.approval_url, {
             headers: { Cookie: f.cookie },

@@ -29,6 +29,12 @@ import {
   type ConnectorGrant,
 } from "../security/connector";
 import {
+  DEVICE_ACCESS_TTL,
+  DEVICE_CLIENT_ID,
+  DEVICE_GRANT_IDLE_TTL,
+  type DeviceGrant,
+} from "../security/device-grants";
+import {
   externalClientName,
   externalRedirectMatches,
   isAllowedCimdId,
@@ -296,6 +302,8 @@ const AUTHORITY_OPERATIONS = [
   "redeem",
   "rotate_connector_refresh",
   "revoke_connector_refresh",
+  "rotate_device_refresh",
+  "revoke_device_refresh",
   "list_connector_grants",
   "review_connector_approval",
   "decide_connector_approval",
@@ -613,7 +621,8 @@ export class AuthorityKernel {
       p.connectorGrantId !== session.connectorGrantId ||
       !this.validSessionChain(p.hash, session) ||
       (session.connectorGrantId &&
-        !this.connectorGrant(session.connectorGrantId))
+        !this.connectorGrant(session.connectorGrantId)) ||
+      (session.deviceGrantId && !this.deviceSessionFamily(session))
     )
       throw new HttpError(401, "invalid_token");
     return session;
@@ -1145,6 +1154,9 @@ export class AuthorityKernel {
         if (session.purpose !== "agent")
           throw new HttpError(403, "agent_session_required");
         this.remove("session:" + p.hash);
+        // A rolling CLI login ends with its session: no refresh may revive it.
+        if (session.deviceGrantId)
+          this.remove("device-grant:" + session.deviceGrantId);
         return true;
       }
       case "logout":
@@ -1156,8 +1168,18 @@ export class AuthorityKernel {
       case "revoke": {
         this.control(p);
         if (c.hash) {
+          const revoked = this.getStored<Session>("session:" + String(c.hash));
+          // Revoking an owner browser session also ends CLI logins approved under it (or under
+          // one of its rotations), even though those logins outlive its expiry.
+          if (revoked?.purpose === "control")
+            this.revokeDeviceGrantsApprovedUnder(String(c.hash));
           this.remove("session:" + String(c.hash));
-          if (!p.bootstrap) this.remove("connector-grant:" + String(c.hash));
+          if (revoked?.deviceGrantId)
+            this.remove("device-grant:" + revoked.deviceGrantId);
+          if (!p.bootstrap) {
+            this.remove("connector-grant:" + String(c.hash));
+            this.remove("device-grant:" + String(c.hash));
+          }
         } else this.put("epoch", this.epoch() + 1);
         return true;
       }
@@ -1555,24 +1577,69 @@ export class AuthorityKernel {
         const parent = grant.parent
           ? this.get<Session>("session:" + grant.parent)
           : null;
+        // A customer-approved CLI login becomes a rolling family detached from the owner's
+        // browser session. Its first access token still ends no later than the access deadline
+        // the owner reviewed; later ones come from DPoP-bound refresh.
+        const rolling =
+          grant.clientId === DEVICE_CLIENT_ID &&
+          !!grant.parent &&
+          !!parent &&
+          parent.purpose === "control" &&
+          typeof c.grantId === "string" &&
+          /^[\w-]{43}$/.test(c.grantId) &&
+          typeof c.nextRefreshHash === "string" &&
+          !!c.nextRefreshHash;
+        const at = now();
+        const family: DeviceGrant | undefined = rolling
+          ? {
+              clientId: grant.clientId,
+              tenant: session.tenant,
+              audience: grant.audience,
+              epoch: this.epoch(),
+              jkt: proof.jkt,
+              aliases: grant.aliases || [],
+              scopes: grant.scopes,
+              policyBindings: grant.policyBindings,
+              policyRevisions: this.policyRevisions(grant.aliases || []),
+              approvedBy: grant.parent!,
+              createdAt: at,
+              lastUsedAt: at,
+              rotationCount: 0,
+              exp: at + DEVICE_GRANT_IDLE_TTL,
+            }
+          : undefined;
         session.exp = Math.min(
           session.exp,
           grant.sessionExp || grant.exp,
-          parent?.exp || session.exp,
+          family ? at + DEVICE_ACCESS_TTL : parent?.exp || session.exp,
         );
         if (session.exp <= now()) throw new HttpError(400, "invalid_grant");
         session.epoch = this.epoch();
-        session.parent = grant.parent;
+        session.parent = family ? undefined : grant.parent;
         session.audience = grant.audience;
         session.scopes = grant.scopes;
         session.aliases = grant.aliases;
         session.policyBindings = grant.policyBindings;
+        if (family) {
+          if (session.tenant !== (this.instanceName || session.tenant))
+            throw new HttpError(400, "invalid_grant");
+          session.jkt = proof.jkt;
+          session.deviceGrantId = String(c.grantId);
+          this.put("device-grant:" + session.deviceGrantId, family, family.exp);
+          this.put(
+            "device-refresh:" + String(c.nextRefreshHash),
+            { grantId: session.deviceGrantId, rotated: false },
+            family.exp,
+          );
+        }
         this.put(
           "session:" + String(c.tokenHash),
           {
             ...session,
             proxyClientId: grant.clientId,
-            policyRevisions: this.policyRevisions(session.aliases || []),
+            policyRevisions:
+              family?.policyRevisions ??
+              this.policyRevisions(session.aliases || []),
             workloadRuleMatched: false,
           } satisfies ProxySession,
           session.exp,
@@ -1633,10 +1700,64 @@ export class AuthorityKernel {
           this.remove(key);
         return true;
       }
+      case "rotate_device_refresh": {
+        const key = "device-refresh:" + String(c.refreshHash);
+        const token = this.get<{ grantId: string; rotated: boolean }>(key);
+        const family = token && this.deviceGrant(token.grantId);
+        const proof = c.proof as Proof | undefined;
+        if (
+          !token ||
+          !family ||
+          family.clientId !== c.clientId ||
+          family.audience !== c.audience ||
+          !proof?.jti ||
+          proof.jkt !== family.jkt
+        )
+          throw new HttpError(400, "invalid_grant");
+        if (token.rotated) {
+          // Reuse of a spent refresh token by the bound key: end the whole login.
+          this.remove("device-grant:" + token.grantId);
+          // A thrown error would roll back revocation along with the failed exchange.
+          return null;
+        }
+        this.replay(proof);
+        const at = now();
+        const renewed: DeviceGrant = {
+          ...family,
+          exp: at + DEVICE_GRANT_IDLE_TTL,
+          lastUsedAt: at,
+          rotationCount: (family.rotationCount || 0) + 1,
+        };
+        // Keep the spent token until the renewed deadline so a later reuse is still detected.
+        this.put(key, { ...token, rotated: true }, renewed.exp);
+        this.put("device-grant:" + token.grantId, renewed, renewed.exp);
+        return this.issueDeviceSession(
+          token.grantId,
+          renewed,
+          String(c.tokenHash),
+          String(c.nextRefreshHash),
+        );
+      }
+      case "revoke_device_refresh": {
+        const token = this.get<{ grantId: string }>(
+          "device-refresh:" + String(c.refreshHash),
+        );
+        const key = token && "device-grant:" + token.grantId;
+        const family = key && this.get<DeviceGrant>(key);
+        if (
+          key &&
+          family &&
+          family.clientId === c.clientId &&
+          family.audience === c.audience &&
+          family.tenant === c.tenant
+        )
+          this.remove(key);
+        return true;
+      }
       case "list_connector_grants": {
         const owner = this.control(p);
         if (p.bootstrap) throw new HttpError(401, "customer_session_required");
-        return this.storage
+        const connectorGrants = this.storage
           .exec<{ key: string; value: string }>(
             "SELECT key, value FROM records WHERE key LIKE 'connector-grant:%' AND expires > ?",
             now(),
@@ -1659,6 +1780,32 @@ export class AuthorityKernel {
                 ]
               : [];
           });
+        const deviceGrants = this.storage
+          .exec<{ key: string; value: string }>(
+            "SELECT key, value FROM records WHERE key LIKE 'device-grant:%' AND expires > ? ORDER BY key",
+            now(),
+          )
+          .toArray()
+          .flatMap(({ key, value }) => {
+            const family = JSON.parse(value) as DeviceGrant;
+            return family.tenant === owner.tenant &&
+              family.epoch === owner.epoch
+              ? [
+                  {
+                    kind: "device" as const,
+                    grantId: key.slice("device-grant:".length),
+                    clientId: family.clientId,
+                    clientName: "AgentSecret CLI",
+                    aliases: family.aliases,
+                    scopes: family.scopes,
+                    createdAt: family.createdAt,
+                    lastUsedAt: family.lastUsedAt,
+                    expiresAt: family.exp,
+                  },
+                ]
+              : [];
+          });
+        return [...connectorGrants, ...deviceGrants];
       }
       case "review_connector_approval":
       case "decide_connector_approval": {
@@ -3663,6 +3810,123 @@ export class AuthorityKernel {
       ? grant
       : null;
   }
+  private deviceGrant(id: string): DeviceGrant | null {
+    const family = this.get<DeviceGrant>("device-grant:" + id);
+    return family &&
+      family.epoch === this.epoch() &&
+      family.exp > now() &&
+      (!this.instanceName || family.tenant === this.instanceName)
+      ? family
+      : null;
+  }
+  private revokeDeviceGrantsApprovedUnder(ancestor: string) {
+    const families = this.storage
+      .exec<{ key: string; value: string }>(
+        "SELECT key, value FROM records WHERE key LIKE 'device-grant:%'",
+      )
+      .toArray();
+    for (const { key, value } of families) {
+      const family = JSON.parse(value) as DeviceGrant;
+      const seen = new Set<string>();
+      let current: string | undefined = family.approvedBy;
+      while (current && !seen.has(current) && seen.size < 256) {
+        if (current === ancestor) {
+          this.remove(key);
+          break;
+        }
+        seen.add(current);
+        current =
+          this.getStored<Session>("session:" + current)?.parent || undefined;
+      }
+    }
+  }
+  /** The live family of a rolling CLI session, bound to the same key and tenant. */
+  private deviceSessionFamily(session: Session): DeviceGrant | null {
+    const family = session.deviceGrantId
+      ? this.deviceGrant(session.deviceGrantId)
+      : null;
+    return family &&
+      !!session.jkt &&
+      family.jkt === session.jkt &&
+      family.tenant === session.tenant &&
+      family.audience === session.audience
+      ? family
+      : null;
+  }
+  private issueDeviceSession(
+    grantId: string,
+    family: DeviceGrant,
+    tokenHash: string,
+    nextRefreshHash: string,
+  ): Session {
+    const at = now();
+    const session: ProxySession = {
+      tenant: family.tenant,
+      purpose: "agent",
+      audience: family.audience,
+      scopes: family.scopes,
+      aliases: family.aliases,
+      policyBindings: family.policyBindings,
+      jkt: family.jkt,
+      deviceGrantId: grantId,
+      epoch: this.epoch(),
+      exp: Math.min(at + DEVICE_ACCESS_TTL, family.exp),
+      proxyClientId: family.clientId,
+      policyRevisions: family.policyRevisions,
+      workloadRuleMatched: false,
+      ...(family.proxyGrantId && { proxyGrantId: family.proxyGrantId }),
+    };
+    if (session.exp <= at) throw new HttpError(400, "invalid_grant");
+    this.put("session:" + tokenHash, session, session.exp);
+    this.put(
+      "device-refresh:" + nextRefreshHash,
+      { grantId, rotated: false },
+      family.exp,
+    );
+    if (family.proxyGrantId)
+      this.extendDeviceApprovals(family.proxyGrantId, grantId, family.exp);
+    const {
+      proxyClientId: _client,
+      policyRevisions: _revisions,
+      workloadRuleMatched: _workload,
+      proxyGrantId: _proxyGrant,
+      ...issued
+    } = session;
+    return issued;
+  }
+  /** First-use approvals of a rolling login live as long as the login does. */
+  private extendDeviceApprovals(
+    proxyGrantId: string,
+    deviceGrantId: string,
+    exp: number,
+  ) {
+    this.put("device-proxy-grant:" + proxyGrantId, deviceGrantId, exp);
+    const prefix = "connector-approval:" + proxyGrantId + ":";
+    const approvals = this.storage
+      .exec<{ key: string; value: string }>(
+        "SELECT key, value FROM records WHERE substr(key, 1, ?) = ? AND (expires IS NULL OR expires > ?)",
+        prefix.length,
+        prefix,
+        now(),
+      )
+      .toArray();
+    for (const { key, value } of approvals) {
+      const id = JSON.parse(value) as string;
+      this.storage.exec(
+        "UPDATE records SET expires = ? WHERE key = ? AND expires < ?",
+        exp,
+        key,
+        exp,
+      );
+      this.storage.exec(
+        "UPDATE records SET expires = ? WHERE key = ? AND expires > ? AND expires < ?",
+        exp,
+        "connector-review:" + id,
+        now(),
+        exp,
+      );
+    }
+  }
   private issueConnectorSession(
     grantId: string,
     grant: ConnectorGrant,
@@ -3708,6 +3972,24 @@ export class AuthorityKernel {
   }
   private reviewGrant(id: string) {
     if (!id.startsWith("dpop:")) return this.connectorGrant(id);
+    const deviceGrantId = this.get<string>("device-proxy-grant:" + id);
+    if (deviceGrantId) {
+      const family = this.deviceGrant(deviceGrantId);
+      if (
+        !family ||
+        family.proxyGrantId !== id ||
+        !family.scopes.includes("secrets:proxy")
+      )
+        return null;
+      return {
+        tenant: family.tenant,
+        exp: family.exp,
+        clientId: family.clientId,
+        aliases: family.aliases,
+        policyBindings: family.policyBindings,
+        policyRevisions: family.policyRevisions,
+      };
+    }
     const hash = this.get<string>("proxy-grant:" + id);
     if (!hash) return null;
     const session = this.get<ProxySession>("session:" + hash);
@@ -3763,6 +4045,23 @@ export class AuthorityKernel {
       )
         return;
       grantId = session.proxyGrantId;
+      // Every session of a rolling CLI login shares the family's review identity, so a
+      // refreshed session keeps the owner's first-use approvals.
+      const family = session.deviceGrantId
+        ? this.deviceSessionFamily(session)
+        : null;
+      if (session.deviceGrantId && !family)
+        throw new HttpError(401, "invalid_token");
+      if (family) {
+        exp = family.exp;
+        if (grantId && family.proxyGrantId !== grantId)
+          throw new HttpError(401, "invalid_token");
+        if (!grantId && family.proxyGrantId) {
+          grantId = family.proxyGrantId;
+          session.proxyGrantId = grantId;
+          this.put("session:" + hash, session, session.exp);
+        }
+      }
       if (!grantId) {
         if (!create) throw new HttpError(403, "approval_required");
         // DPoP grants redeem once. Give each session its own review identity,
@@ -3770,8 +4069,19 @@ export class AuthorityKernel {
         grantId = "dpop:" + random(32);
         session.proxyGrantId = grantId;
         session.policyRevisions ??= this.policyRevisions(session.aliases);
-        this.put("session:" + hash, session, exp);
-        this.put("proxy-grant:" + grantId, hash, exp);
+        this.put("session:" + hash, session, session.exp);
+        if (family && session.deviceGrantId) {
+          this.put(
+            "device-grant:" + session.deviceGrantId,
+            { ...family, proxyGrantId: grantId },
+            family.exp,
+          );
+          this.put(
+            "device-proxy-grant:" + grantId,
+            session.deviceGrantId,
+            family.exp,
+          );
+        } else this.put("proxy-grant:" + grantId, hash, exp);
       }
     }
     const approval = this.getOrCreateApproval(

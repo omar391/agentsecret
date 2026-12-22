@@ -113,6 +113,8 @@ export interface Session {
   jkt?: string;
   /** Present only on Bearer sessions issued for a hosted MCP connector. */
   connectorGrantId?: string;
+  /** Present only on DPoP agent sessions issued from a rolling CLI login family. */
+  deviceGrantId?: string;
   exp: number;
   epoch: number;
   parent?: string;

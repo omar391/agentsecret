@@ -18,6 +18,8 @@ export interface Credentials {
   accessToken: string;
   expiresAt: number;
   tenant: string;
+  /** DPoP-bound rolling refresh token of a CLI login; absent for older logins. */
+  refreshToken?: string;
 }
 const folder =
   process.env.AGENTSECRET_CONFIG_DIR || path.join(homedir(), ".agentsecret-v3");
@@ -426,7 +428,8 @@ export function completePendingSecretWrite(
     }
   });
 }
-function withSessionStateLock<T>(work: () => T): T {
+class SessionStateLockBusy extends Error {}
+function acquireSessionStateLock() {
   if (existsSync(folder) && lstatSync(folder).isSymbolicLink())
     throw new Error("Refusing symlinked credential directory.");
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -473,7 +476,7 @@ function withSessionStateLock<T>(work: () => T): T {
             " after confirming no AgentSecret CLI is running.",
         );
       }
-      throw new Error(
+      throw new SessionStateLockBusy(
         "Local session state is being updated by another AgentSecret process; retry.",
       );
     }
@@ -485,10 +488,83 @@ function withSessionStateLock<T>(work: () => T): T {
       JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
       { mode: 0o600, flag: "wx" },
     );
+  } catch (error) {
+    rmSync(sessionStateLock, { recursive: true, force: true });
+    throw error;
+  }
+}
+function releaseSessionStateLock() {
+  rmSync(sessionStateLock, { recursive: true, force: true });
+}
+function withSessionStateLock<T>(work: () => T): T {
+  acquireSessionStateLock();
+  try {
     return work();
   } finally {
-    rmSync(sessionStateLock, { recursive: true, force: true });
+    releaseSessionStateLock();
   }
+}
+/**
+ * Hold the session-state lock across asynchronous work (a token refresh). A concurrent holder is
+ * waited for, briefly, instead of failing: it is usually another CLI process refreshing the same
+ * login, whose result the caller then reuses.
+ */
+async function withSessionStateLockAsync<T>(
+  work: () => Promise<T>,
+  waitMs = 20_000,
+): Promise<T> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      acquireSessionStateLock();
+      break;
+    } catch (error) {
+      if (!(error instanceof SessionStateLockBusy) || Date.now() >= deadline)
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  try {
+    return await work();
+  } finally {
+    releaseSessionStateLock();
+  }
+}
+function writeSessionMetadata(value: Credentials) {
+  const temp = path.join(folder, "session-" + crypto.randomUUID() + ".tmp");
+  writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+/**
+ * Refresh the stored login under the session-state lock, so two processes never both spend the
+ * same refresh token (a second spend would revoke the login). `exchange` runs only while the
+ * stored session is still exactly `expected`; if another process already replaced it, the
+ * replacement is returned unchanged. On `invalid_grant` the local session and signing key are
+ * removed. The signing key itself never changes on refresh.
+ */
+export async function refreshStoredSession(
+  expected: Credentials,
+  exchange: (current: Credentials) => Promise<Credentials | "invalid_grant">,
+): Promise<Credentials | "invalid_grant" | null> {
+  return withSessionStateLockAsync(async () => {
+    const current = load();
+    if (!current || current.server !== expected.server) return null;
+    if (JSON.stringify(current) !== JSON.stringify(expected)) return current;
+    const result = await exchange(current);
+    if (result === "invalid_grant") {
+      removeSession(current);
+      return result;
+    }
+    if (result.server !== current.server || result.tenant !== current.tenant)
+      throw new Error("Session refresh returned a different login.");
+    writeSessionMetadata(result);
+    return result;
+  });
 }
 function removeSession(saved: Credentials) {
   try {
