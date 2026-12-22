@@ -56,7 +56,8 @@ export function SecretsTab({ c }: { c: AppController }) {
 
         {vaultConnections.filter(
           (connection) =>
-            connection.provider === "onepassword-connect" &&
+            (connection.provider === "onepassword-connect" ||
+              (connection.provider === "bitwarden" && saveMode === "create")) &&
             (saveMode === "delete"
               ? connection.capabilities?.delete === true
               : saveMode === "update"
@@ -65,7 +66,8 @@ export function SecretsTab({ c }: { c: AppController }) {
         ).length === 0 && (
           <p className="notice notice-warn" role="status">
             No {saveMode}-capable connection is connected. Add a 1Password
-            Connect connection with this capability in Vault Connections first.
+            Connect connection with this capability, or a Bitwarden Secrets
+            Manager connection for new secrets, in Vault Connections first.
           </p>
         )}
         {saveStatus === "saved" && (

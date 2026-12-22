@@ -42,12 +42,13 @@ const CAPABILITIES: Record<ProviderMode, ProviderCapabilities> = {
   "bitwarden-secrets-manager": {
     status: "implemented",
     read: true,
-    create: false,
+    create: true,
     update: false,
     conditionalUpdate: false,
-    verifyAfterWrite: false,
+    verifyAfterWrite: true,
     delete: false,
-    reason: "The current adapter implements authenticated read only.",
+    reason:
+      "Authenticated read, and create-only writes by the owner (dashboard or an owner-approved configure login) into the machine account's single project, verified by reading back. Agent writes, update and delete are unsupported.",
   },
   "bitwarden-password-manager": {
     status: "requires-companion",

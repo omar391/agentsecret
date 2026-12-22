@@ -100,7 +100,9 @@ export function SaveSecretForm({ c }: { c: AppController }) {
           <option value="">Choose a connection</option>
           {vaultConnections.map((connection) => {
             const canCreate =
-              connection.provider === "onepassword-connect" &&
+              (connection.provider === "onepassword-connect" ||
+                (connection.provider === "bitwarden" &&
+                  saveMode === "create")) &&
               (saveMode === "delete"
                 ? connection.capabilities?.delete === true
                 : saveMode === "update"

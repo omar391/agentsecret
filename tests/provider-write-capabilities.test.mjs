@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { unit } from "./unit-helpers.mjs";
 
-test("BWS write intents fail closed before any provider request", async (t) => {
+test("BWS update and delete fail closed before any provider request; create needs a valid token", async (t) => {
   let outbound = 0;
   t.mock.method(globalThis, "fetch", async () => {
     outbound++;
@@ -14,7 +14,16 @@ test("BWS write intents fail closed before any provider request", async (t) => {
     accessToken: "synthetic-bitwarden-secrets-manager-token",
   };
 
-  for (const intent of ["create", "update", "delete"]) {
+  // Create is the owner-only Secrets Manager write; a malformed token is refused locally.
+  await assert.rejects(
+    unit.writeSecret(config, "create", "synthetic-title", "synthetic-value"),
+    (error) =>
+      error instanceof Error &&
+      error.status === 400 &&
+      error.code === "invalid_bitwarden_configuration",
+  );
+
+  for (const intent of ["update", "delete"]) {
     await assert.rejects(
       unit.writeSecret(
         config,

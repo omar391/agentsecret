@@ -133,19 +133,25 @@ export async function providerJson(
 export function formEncoded(fields: Record<string, string>): string {
   return new URLSearchParams(fields).toString();
 }
-export async function resolveBitwarden(
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const ACCESS_TOKEN =
+  /^0\.([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.([^.:]+):([^:]+)$/i;
+/** Local shape check for a machine-account access token; no provider request. */
+export function isBitwardenAccessToken(token: string): boolean {
+  return ACCESS_TOKEN.test(token);
+}
+interface BitwardenSession {
+  accessToken: string;
+  organization: string;
+  organizationKey: Uint8Array;
+  apiUrl: string;
+}
+/** Exchange a machine-account access token for an API token and the organization key. */
+async function bitwardenSession(
   config: BitwardenConfig,
-  secretId: string,
-): Promise<string> {
-  const match =
-    /^0\.([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.([^.:]+):([^:]+)$/i.exec(
-      config.accessToken,
-    );
-  if (
-    !match ||
-    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(secretId)
-  )
-    throw new HttpError(400, "invalid_bitwarden_configuration");
+): Promise<BitwardenSession> {
+  const match = ACCESS_TOKEN.exec(config.accessToken);
+  if (!match) throw new HttpError(400, "invalid_bitwarden_configuration");
   const tokenKey = await accessTokenKey(unbase64(match[3]));
   const auth = await providerJson(
     (config.identityUrl || "https://identity.bitwarden.com") + "/connect/token",
@@ -175,25 +181,131 @@ export async function resolveBitwarden(
       new TextDecoder().decode(unbase64(auth.access_token.split(".")[1])),
     );
     organization = token.organization;
-    if (typeof organization !== "string") throw new Error();
+    if (typeof organization !== "string" || !UUID.test(organization))
+      throw new Error();
   } catch {
     throw new HttpError(502, "invalid_bitwarden_encrypted_payload");
   }
   const organizationKey = unbase64(payload.encryptionKey);
-  const secret = await providerJson(
-    (config.apiUrl || "https://api.bitwarden.com") + "/secrets/" + secretId,
-    {
-      headers: {
-        Authorization: "Bearer " + auth.access_token,
-        Accept: "application/json",
-      },
+  if (organizationKey.length !== 64)
+    throw new HttpError(502, "invalid_bitwarden_encrypted_payload");
+  return {
+    accessToken: auth.access_token,
+    organization,
+    organizationKey,
+    apiUrl: config.apiUrl || "https://api.bitwarden.com",
+  };
+}
+async function readSecret(
+  session: BitwardenSession,
+  secretId: string,
+): Promise<string> {
+  const secret = await providerJson(session.apiUrl + "/secrets/" + secretId, {
+    headers: {
+      Authorization: "Bearer " + session.accessToken,
+      Accept: "application/json",
     },
-  );
+  });
   if (
     secret.id !== secretId ||
-    secret.organizationId !== organization ||
+    secret.organizationId !== session.organization ||
     typeof secret.value !== "string"
   )
     throw new HttpError(502, "invalid_bitwarden_response");
-  return decryptBitwarden(secret.value, organizationKey);
+  return decryptBitwarden(secret.value, session.organizationKey);
+}
+export async function resolveBitwarden(
+  config: BitwardenConfig,
+  secretId: string,
+): Promise<string> {
+  if (!UUID.test(secretId))
+    throw new HttpError(400, "invalid_bitwarden_configuration");
+  return readSecret(await bitwardenSession(config), secretId);
+}
+/** Authenticated AES256-CBC/HMAC-SHA256 EncString type 2, the only form this adapter reads. */
+export async function encryptBitwarden(
+  value: string,
+  key: Uint8Array,
+): Promise<string> {
+  if (key.length !== 64) throw new HttpError(500, "invalid_bitwarden_key");
+  const iv = crypto.getRandomValues(new Uint8Array(16));
+  const encryptionKey = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(key.slice(0, 32)).buffer,
+    "AES-CBC",
+    false,
+    ["encrypt"],
+  );
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-CBC", iv: new Uint8Array(iv).buffer },
+      encryptionKey,
+      new Uint8Array(encoder.encode(value)).buffer,
+    ),
+  );
+  const mac = await hmac(key.slice(32), concat(iv, ciphertext));
+  const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+  return "2." + b64(iv) + "|" + b64(ciphertext) + "|" + b64(mac);
+}
+/**
+ * Create one Secrets Manager secret in the only project the machine account can see and verify
+ * it by reading it back. Returns the new secret's UUID; the value never leaves this function
+ * except encrypted to Bitwarden. No project or more than one is refused rather than guessed; a
+ * read-only project is refused by Bitwarden itself. If the read-back fails after Bitwarden
+ * accepted the create, the secret stays there and the outcome is reported as unknown.
+ */
+export async function createBitwardenSecret(
+  config: BitwardenConfig,
+  title: string,
+  value: string,
+): Promise<{ reference: string; verified: boolean }> {
+  const session = await bitwardenSession(config);
+  const headers = {
+    Authorization: "Bearer " + session.accessToken,
+    Accept: "application/json",
+  };
+  const projects = await providerJson(
+    session.apiUrl + "/organizations/" + session.organization + "/projects",
+    { headers },
+  );
+  const listed = Array.isArray(projects.data) ? projects.data : [];
+  if (listed.length !== 1)
+    throw new HttpError(409, "bitwarden_project_ambiguous");
+  const project = listed[0];
+  if (
+    !project ||
+    typeof project.id !== "string" ||
+    !UUID.test(project.id) ||
+    (project.organizationId !== undefined &&
+      project.organizationId !== session.organization)
+  )
+    throw new HttpError(502, "invalid_bitwarden_response");
+  const created = await providerJson(
+    session.apiUrl + "/organizations/" + session.organization + "/secrets",
+    {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: await encryptBitwarden(title.trim(), session.organizationKey),
+        value: await encryptBitwarden(value, session.organizationKey),
+        note: await encryptBitwarden("", session.organizationKey),
+        projectIds: [project.id],
+      }),
+    },
+  );
+  const id = created.id;
+  if (
+    typeof id !== "string" ||
+    !UUID.test(id) ||
+    created.organizationId !== session.organization
+  )
+    throw new HttpError(502, "save_outcome_unknown");
+  let readBack: string;
+  try {
+    readBack = await readSecret(session, id);
+  } catch {
+    throw new HttpError(502, "save_outcome_unknown");
+  }
+  if (readBack !== value) throw new HttpError(502, "save_outcome_unknown");
+  return { reference: id.toLowerCase(), verified: true };
 }

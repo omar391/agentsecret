@@ -638,7 +638,10 @@ export function useAppController() {
     const isDelete = saveMode === "delete";
     if (
       !connection ||
-      connection.provider !== "onepassword-connect" ||
+      !(
+        connection.provider === "onepassword-connect" ||
+        (connection.provider === "bitwarden" && !isUpdate && !isDelete)
+      ) ||
       !(isDelete
         ? connection.capabilities?.delete
         : isUpdate

@@ -8,6 +8,7 @@ import {
   findConnectReferenceByTitle,
   updateConnectSecret,
 } from "./onepassword";
+import { createBitwardenSecret } from "../bitwarden/client";
 
 export type SecretWriteIntent = "create" | "update" | "delete";
 
@@ -26,7 +27,9 @@ function isCompanionProvider(config: VaultConfig): config is Extract<
   VaultConfig,
   {
     type:
-      "bitwarden-password-manager" | "onepassword-service-account" | "lastpass";
+      | "bitwarden-password-manager"
+      | "onepassword-service-account"
+      | "lastpass";
   }
 > {
   return (
@@ -49,6 +52,15 @@ export async function writeSecret(
   target: string,
   value?: string,
 ): Promise<SecretWriteReceipt> {
+  // Bitwarden Secrets Manager supports create only; callers gate who may reach it.
+  if (config.type === "bitwarden" && intent === "create") {
+    if (typeof value !== "string")
+      throw new HttpError(400, "invalid_secret_save_input");
+    const receipt = await createBitwardenSecret(config, target, value);
+    if (!receipt.verified || !receipt.reference)
+      throw new HttpError(502, "save_outcome_unknown");
+    return { reference: receipt.reference, verified: true };
+  }
   if (config.type !== "onepassword-connect")
     throw new HttpError(409, "provider_write_unsupported");
   if (intent !== "delete" && typeof value !== "string")

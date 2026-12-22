@@ -245,8 +245,10 @@ function providerWriteTargetValid(
       return false;
     const companion = companionWriteProvider(provider);
     if (companion) return companionTargetValid(companion, "create", target);
+    if (provider === "bitwarden") return true;
     return CONNECT_TITLE.test(target);
   }
+  if (provider === "bitwarden") return false;
   const companion = companionWriteProvider(provider);
   if (companion) {
     if (intent === "delete" && companion !== COMPANION_DELETE_PROVIDER)
@@ -283,7 +285,12 @@ function companionTargetValid(
   return SERVICE_ACCOUNT_REFERENCE.test(target);
 }
 
+const BITWARDEN_SECRET_REFERENCE =
+  /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
 function savedReferenceValid(provider: string, reference: string): boolean {
+  if (provider === "bitwarden")
+    return BITWARDEN_SECRET_REFERENCE.test(reference);
   const companion = companionWriteProvider(provider);
   return companion
     ? companionTargetValid(companion, "update", reference)
@@ -446,10 +453,10 @@ export class AuthorityKernel {
   }
   private get<T>(key: string): T | null {
     const row = this.storage
-      .exec<{ value: string; expires: number | null }>(
-        "SELECT value, expires FROM records WHERE key = ?",
-        key,
-      )
+      .exec<{
+        value: string;
+        expires: number | null;
+      }>("SELECT value, expires FROM records WHERE key = ?", key)
       .toArray()[0];
     return row && (row.expires === null || row.expires > now())
       ? (JSON.parse(row.value) as T)
@@ -462,10 +469,10 @@ export class AuthorityKernel {
   }
   private getAt<T>(key: string, at: number): T | null {
     const row = this.storage
-      .exec<{ value: string; expires: number | null }>(
-        "SELECT value, expires FROM records WHERE key = ?",
-        key,
-      )
+      .exec<{
+        value: string;
+        expires: number | null;
+      }>("SELECT value, expires FROM records WHERE key = ?", key)
       .toArray()[0];
     return row && (row.expires === null || row.expires > at)
       ? (JSON.parse(row.value) as T)
@@ -2228,7 +2235,9 @@ export class AuthorityKernel {
         if (
           !policy?.secretWrite?.[
             (intent === "ensure" ? "update" : intent) as
-              "create" | "update" | "delete"
+              | "create"
+              | "update"
+              | "delete"
           ] ||
           !session.policyBindings?.[alias] ||
           session.policyBindings[alias] !== JSON.stringify(policy)
@@ -2672,7 +2681,8 @@ export class AuthorityKernel {
         )
           throw new HttpError(409, "provider_selector_unsupported");
         const findSelector = c.findSelector as
-          SecretPolicy["findSelector"] | undefined;
+          | SecretPolicy["findSelector"]
+          | undefined;
         if (findSelector) {
           if (typeof current.secretId !== "string")
             throw new HttpError(409, "explicit_secret_reference_required");
@@ -2796,10 +2806,9 @@ export class AuthorityKernel {
         if (!browserGrantOriginAllowed(request.origin, policy.allowedDomains))
           throw new HttpError(403, "browser_grant_origin_denied");
         const activeGrantCount = this.storage
-          .exec<{ count: number }>(
-            "SELECT COUNT(*) AS count FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?",
-            now(),
-          )
+          .exec<{
+            count: number;
+          }>("SELECT COUNT(*) AS count FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?", now())
           .toArray()[0]?.count;
         if ((activeGrantCount || 0) >= 100)
           throw new HttpError(409, "browser_grant_limit_reached");
@@ -2930,10 +2939,10 @@ export class AuthorityKernel {
         );
         const revokedAt = now();
         for (const row of this.storage
-          .exec<{ key: string; value: string }>(
-            "SELECT key, value FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?",
-            revokedAt,
-          )
+          .exec<{
+            key: string;
+            value: string;
+          }>("SELECT key, value FROM records WHERE key LIKE 'browser-grant:%' AND expires > ?", revokedAt)
           .toArray()) {
           const grant = JSON.parse(row.value) as BrowserGrantRecord;
           if (
@@ -3103,7 +3112,9 @@ export class AuthorityKernel {
               (String(c.intent || "create") === "ensure"
                 ? "update"
                 : String(c.intent || "create")) as
-                "create" | "update" | "delete"
+                | "create"
+                | "update"
+                | "delete"
             ] ||
             !session.policyBindings?.[alias!] ||
             session.policyBindings[alias!] !== JSON.stringify(policy) ||
@@ -3134,8 +3145,15 @@ export class AuthorityKernel {
         const commandConnection = (
           this.get<any[]>("vault:connections") || []
         ).find((item) => item.id === connectionId);
+        // Bitwarden Secrets Manager accepts only an owner's dashboard create (no agent writes).
+        const ownerSecretsManagerCreate =
+          commandConnection?.provider === "bitwarden" &&
+          intent === "create" &&
+          !agentHash &&
+          privateInputRequestId === undefined;
         if (
           commandConnection &&
+          !ownerSecretsManagerCreate &&
           !this.companionWritesEnabled(commandConnection.provider)
         )
           throw new HttpError(409, "provider_write_unsupported");
@@ -3421,10 +3439,20 @@ export class AuthorityKernel {
         const completionConnection = (
           this.get<any[]>("vault:connections") || []
         ).find((item) => item.id === existing.connectionId);
+        // Only the owner who reserved a dashboard create may complete it; configure-login
+        // records commit through configure_alias instead.
+        const ownerSecretsManagerCreate =
+          p?.purpose !== "agent" &&
+          completionConnection?.provider === "bitwarden" &&
+          existing.intent === "create" &&
+          !existing.agentHash &&
+          !existing.executorId &&
+          !existing.configureGrantId;
         if (
           status !== "saved" ||
           !completionConnection ||
-          !this.companionWritesEnabled(completionConnection.provider) ||
+          (!ownerSecretsManagerCreate &&
+            !this.companionWritesEnabled(completionConnection.provider)) ||
           !savedReferenceValid(completionConnection.provider, reference) ||
           c.verified !== true ||
           (existing.intent === "ensure"
@@ -3632,10 +3660,9 @@ export class AuthorityKernel {
           throw new HttpError(503, "vault_connection_changed");
         const activeCapabilities =
           this.storage
-            .exec<{ count: number }>(
-              "SELECT COUNT(*) AS count FROM records WHERE key LIKE 'proxy-capability:%' AND expires > ?",
-              now(),
-            )
+            .exec<{
+              count: number;
+            }>("SELECT COUNT(*) AS count FROM records WHERE key LIKE 'proxy-capability:%' AND expires > ?", now())
             .toArray()[0]?.count || 0;
         if (activeCapabilities >= 100)
           throw new HttpError(429, "proxy_capability_limit");
@@ -3806,7 +3833,13 @@ export class AuthorityKernel {
             createdVia,
           },
         ]);
-        this.noteConfigured(grantId, family, "vault_connection", next.alias, at);
+        this.noteConfigured(
+          grantId,
+          family,
+          "vault_connection",
+          next.alias,
+          at,
+        );
         this.configureAudit({
           event: "configure_vault_connect",
           via: "CLI login " + grantId,
@@ -3825,7 +3858,9 @@ export class AuthorityKernel {
         const { grantId, family, session } = this.configureLogin(p);
         const phase = String(c.phase || "");
         const at = this.secretSaveNow(c.testNow);
-        const alias = String((c.draft as SecretPolicy | undefined)?.alias || c.alias || "");
+        const alias = String(
+          (c.draft as SecretPolicy | undefined)?.alias || c.alias || "",
+        );
         if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(alias))
           throw new HttpError(400, "invalid_policy");
         const pendingKey = "configure-pending:" + alias;
@@ -3916,9 +3951,14 @@ export class AuthorityKernel {
         // A new value is written to the vault first; the alias is created only when the write is
         // verified. The reservation uses the same per-connection lock as every other vault write,
         // so a dashboard edit or delete of the connection waits for it.
+        // Configure logins may store new values in 1Password Connect or, create-only, in
+        // Bitwarden Secrets Manager; both are cloud adapters that verify by reading back.
         if (
-          connection.provider !== "onepassword-connect" ||
-          !this.companionWritesEnabled(connection.provider)
+          !(
+            connection.provider === "bitwarden" ||
+            (connection.provider === "onepassword-connect" &&
+              this.companionWritesEnabled(connection.provider))
+          )
         )
           throw new HttpError(409, "provider_write_unsupported");
         const operationId = String(c.operationId || "");
@@ -3983,7 +4023,10 @@ export class AuthorityKernel {
         const target = this.releaseTarget(session, String(c.alias || ""));
         if (c.op === "release_status") return { status: "ready" };
         const credentialId = String(c.credentialId || "");
-        if (!RELEASE_ID.test(credentialId) || this.getStored("release:" + credentialId))
+        if (
+          !RELEASE_ID.test(credentialId) ||
+          this.getStored("release:" + credentialId)
+        )
           throw new HttpError(400, "invalid_credential_id");
         const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
         const used = this.get<number>(usageKey) || 0;
@@ -4022,8 +4065,13 @@ export class AuthorityKernel {
           throw new HttpError(409, "credential_state_conflict");
         if (c.outcome === "issued") {
           const childTokenId =
-            record.kind === "cloudflare-mint" ? String(c.childTokenId || "") : "";
-          if (record.kind === "cloudflare-mint" && !/^[0-9a-f]{32}$/.test(childTokenId))
+            record.kind === "cloudflare-mint"
+              ? String(c.childTokenId || "")
+              : "";
+          if (
+            record.kind === "cloudflare-mint" &&
+            !/^[0-9a-f]{32}$/.test(childTokenId)
+          )
             throw new HttpError(400, "invalid_child_token");
           this.put(
             key,
@@ -4034,10 +4082,11 @@ export class AuthorityKernel {
             } satisfies ReleaseRecord,
             record.expiresAt + RELEASE_RETENTION,
           );
-        } else
-          this.put(key, { ...record, status: "failed" }, now() + 86400);
+        } else this.put(key, { ...record, status: "failed" }, now() + 86400);
         this.releaseAudit(
-          c.outcome === "issued" ? "credential_issued" : "credential_issue_failed",
+          c.outcome === "issued"
+            ? "credential_issued"
+            : "credential_issue_failed",
           credentialId,
           record,
         );
@@ -4067,7 +4116,11 @@ export class AuthorityKernel {
           // The parent alias changed or disappeared: the child cannot be deleted early and
           // lapses at its own expiry. Recorded so the owner sees it.
           this.put(key, { ...record, status: "revoked" }, now() + 86400);
-          this.releaseAudit("credential_revoke_unverified", credentialId, record);
+          this.releaseAudit(
+            "credential_revoke_unverified",
+            credentialId,
+            record,
+          );
           return { status: "gone" };
         }
         return {
@@ -4203,10 +4256,7 @@ export class AuthorityKernel {
     };
     for (const key of Object.keys(saved) as Array<keyof SecretPolicy>)
       if (saved[key] === undefined) delete saved[key];
-    this.savePolicies([
-      ...(this.get<SecretPolicy[]>("policies") || []),
-      saved,
-    ]);
+    this.savePolicies([...(this.get<SecretPolicy[]>("policies") || []), saved]);
     this.noteConfigured(grantId, family, "alias", saved.alias, at, saved);
     this.configureAudit({
       event: "configure_alias_created",
@@ -4391,11 +4441,7 @@ export class AuthorityKernel {
       this.storage.transactionSync(() => {
         const current = this.getStored<ReleaseRecord>(key);
         if (current?.status !== "issued") return;
-        this.put(
-          key,
-          { ...current, status: "expired_cleaned" },
-          now() + 86400,
-        );
+        this.put(key, { ...current, status: "expired_cleaned" }, now() + 86400);
         this.releaseAudit(
           target ? "credential_cleanup" : "credential_cleanup_unverified",
           key.slice("release:".length),
@@ -4576,9 +4622,10 @@ export class AuthorityKernel {
     // is shared by every older and newer digest of that sign-in.
     const chain = new Set(this.rotationChain(revokedHash));
     const families = this.storage
-      .exec<{ key: string; value: string }>(
-        "SELECT key, value FROM records WHERE key LIKE 'device-grant:%'",
-      )
+      .exec<{
+        key: string;
+        value: string;
+      }>("SELECT key, value FROM records WHERE key LIKE 'device-grant:%'")
       .toArray();
     for (const { key, value } of families) {
       const family = JSON.parse(value) as DeviceGrant;
@@ -4671,12 +4718,10 @@ export class AuthorityKernel {
     this.put("device-proxy-grant:" + proxyGrantId, deviceGrantId, exp);
     const prefix = "connector-approval:" + proxyGrantId + ":";
     const approvals = this.storage
-      .exec<{ key: string; value: string }>(
-        "SELECT key, value FROM records WHERE substr(key, 1, ?) = ? AND (expires IS NULL OR expires > ?)",
-        prefix.length,
-        prefix,
-        now(),
-      )
+      .exec<{
+        key: string;
+        value: string;
+      }>("SELECT key, value FROM records WHERE substr(key, 1, ?) = ? AND (expires IS NULL OR expires > ?)", prefix.length, prefix, now())
       .toArray();
     for (const { key, value } of approvals) {
       const id = JSON.parse(value) as string;
@@ -5123,9 +5168,9 @@ export class AuthorityKernel {
     if (!this.get("account:deleting")) {
       if (
         this.storage
-          .exec<{ count: number }>(
-            "SELECT COUNT(*) AS count FROM records WHERE expires IS NOT NULL",
-          )
+          .exec<{
+            count: number;
+          }>("SELECT COUNT(*) AS count FROM records WHERE expires IS NOT NULL")
           .one().count
       ) {
         await this.storage.setAlarm(Date.now() + 60_000);

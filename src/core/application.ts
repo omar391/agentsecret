@@ -82,7 +82,7 @@ import {
   type Envelope,
 } from "../vaults/encryption";
 import { referenceContainsValue, validateVault } from "../vaults/manager";
-import { resolveBitwarden } from "../bitwarden/client";
+import { isBitwardenAccessToken, resolveBitwarden } from "../bitwarden/client";
 import {
   findSecretByReference,
   findSecretByTitle,
@@ -280,7 +280,10 @@ async function performCustomerSecretWrite(
   if (!connection) throw new HttpError(404, "vault_connection_not_found");
   if (privateInput && connection.revision !== privateInput.revision)
     throw new HttpError(409, "private_input_policy_changed");
-  if (connection.provider !== "onepassword-connect")
+  // Bitwarden Secrets Manager: owner dashboard create only (no update, no private-input ticket).
+  const secretsManagerCreate =
+    connection.provider === "bitwarden" && !isUpdate && !privateInput;
+  if (connection.provider !== "onepassword-connect" && !secretsManagerCreate)
     throw new HttpError(409, "provider_write_unsupported");
   if (isUpdate) {
     parseConnectReference(target);
@@ -294,8 +297,13 @@ async function performCustomerSecretWrite(
       revision: connection.revision,
     }),
   );
-  if (config.type !== "onepassword-connect")
-    throw new HttpError(409, "provider_write_unsupported");
+  if (config.type !== connection.provider)
+    throw new HttpError(409, "vault_connection_changed");
+  if (
+    config.type === "bitwarden" &&
+    !isBitwardenAccessToken(config.accessToken)
+  )
+    throw new HttpError(400, "invalid_bitwarden_configuration");
 
   const reservation = await authority<{
     status: string;
@@ -320,6 +328,7 @@ async function performCustomerSecretWrite(
     if (reservation.legacyBinding) {
       let previousValueDigest: string | undefined;
       try {
+        if (config.type !== "onepassword-connect") throw new Error();
         const previousValue = await resolveConnect(config, reference);
         if (isWellFormedUnicode(previousValue))
           previousValueDigest = await hash(previousValue);
@@ -727,13 +736,19 @@ async function configureVaultConnect(
   let config;
   if (input.provider === "bitwarden-sm" && keys === "name,provider,token")
     config = validateVault({ type: "bitwarden", accessToken: input.token });
-  else if (input.provider === "onepassword-sa" && keys === "name,provider,vaultId")
+  else if (
+    input.provider === "onepassword-sa" &&
+    keys === "name,provider,vaultId"
+  )
     config = validateVault({
       type: "onepassword-service-account",
       vaultId: input.vaultId,
     });
   else throw new HttpError(400, "invalid_vault_connection");
-  if (typeof input.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(input.name))
+  if (
+    typeof input.name !== "string" ||
+    !/^[A-Za-z0-9_-]{1,64}$/.test(input.name)
+  )
     throw new HttpError(400, "invalid_vault_connection_alias");
   const id = random(24);
   const envelope = await encryptConfig(config, principal.tenant, env, {
