@@ -120,8 +120,7 @@ type Target = {
   policy: SecretPolicy;
   vault: Envelope | null;
   connection:
-    | ({ id: string; revision: number } & Record<string, unknown>)
-    | null;
+    ({ id: string; revision: number } & Record<string, unknown>) | null;
 };
 
 async function storedValue(principal: Principal, target: Target, env: Env) {

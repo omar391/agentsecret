@@ -2263,9 +2263,7 @@ export class AuthorityKernel {
         if (
           !policy?.secretWrite?.[
             (intent === "ensure" ? "update" : intent) as
-              | "create"
-              | "update"
-              | "delete"
+              "create" | "update" | "delete"
           ] ||
           !session.policyBindings?.[alias] ||
           session.policyBindings[alias] !== JSON.stringify(policy)
@@ -2709,8 +2707,7 @@ export class AuthorityKernel {
         )
           throw new HttpError(409, "provider_selector_unsupported");
         const findSelector = c.findSelector as
-          | SecretPolicy["findSelector"]
-          | undefined;
+          SecretPolicy["findSelector"] | undefined;
         if (findSelector) {
           if (typeof current.secretId !== "string")
             throw new HttpError(409, "explicit_secret_reference_required");
@@ -3146,9 +3143,7 @@ export class AuthorityKernel {
               (String(c.intent || "create") === "ensure"
                 ? "update"
                 : String(c.intent || "create")) as
-                | "create"
-                | "update"
-                | "delete"
+                "create" | "update" | "delete"
             ] ||
             !session.policyBindings?.[alias!] ||
             session.policyBindings[alias!] !== JSON.stringify(policy) ||
@@ -4014,13 +4009,11 @@ export class AuthorityKernel {
         // so a dashboard edit or delete of the connection waits for it.
         // Configure logins may store new values in 1Password Connect or, create-only, in
         // Bitwarden Secrets Manager; both are cloud adapters that verify by reading back.
-        if (
-          !(
-            connection.provider === "bitwarden" ||
-            (connection.provider === "onepassword-connect" &&
-              this.companionWritesEnabled(connection.provider))
-          )
-        )
+        if (!(
+          connection.provider === "bitwarden" ||
+          (connection.provider === "onepassword-connect" &&
+            this.companionWritesEnabled(connection.provider))
+        ))
           throw new HttpError(409, "provider_write_unsupported");
         const operationId = String(c.operationId || "");
         const title = String(c.title || "");

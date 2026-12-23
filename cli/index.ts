@@ -1049,9 +1049,7 @@ async function serviceAccountBindingForAlias(
     connectionId: record.connectionId,
     connectionRevision: record.revision as number,
     providerMode: record.provider as
-      | "bitwarden-password-manager"
-      | "lastpass"
-      | "onepassword-service-account",
+      "bitwarden-password-manager" | "lastpass" | "onepassword-service-account",
   };
 }
 
@@ -1579,9 +1577,7 @@ async function companionBindingForAlias(
   session: Awaited<ReturnType<typeof credentials>>,
   alias: string,
   expectedMode:
-    | "bitwarden-password-manager"
-    | "onepassword-service-account"
-    | "lastpass",
+    "bitwarden-password-manager" | "onepassword-service-account" | "lastpass",
 ): Promise<{
   binding: ProviderCredentialBinding;
   read: boolean;
@@ -1781,9 +1777,7 @@ async function localCompanionResponse(
   request: unknown,
   remoteResponse: unknown,
   expectedMode:
-    | "bitwarden-password-manager"
-    | "onepassword-service-account"
-    | "lastpass",
+    "bitwarden-password-manager" | "onepassword-service-account" | "lastpass",
   consume?: (value: string) => Promise<void>,
 ): Promise<string | null> {
   if (
@@ -2182,12 +2176,7 @@ async function readSecretInput(): Promise<string> {
   const decoder = new StringDecoder("utf8");
   let value = "";
   let escapeState:
-    | "none"
-    | "introducer"
-    | "csi"
-    | "ss3"
-    | "osc"
-    | "osc_escape" = "none";
+    "none" | "introducer" | "csi" | "ss3" | "osc" | "osc_escape" = "none";
   let escapeSequence = "";
   let bracketedPaste = false;
   process.stderr.write("\u001b[?2004hSecret value (hidden): ");

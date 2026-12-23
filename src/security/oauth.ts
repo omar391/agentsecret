@@ -302,7 +302,11 @@ export async function authorize(
         aliases: string[];
         policies: SecretPolicy[];
         connections: VaultConnection[];
-        vaultConnections?: Array<{ id: string; alias: string; provider: string }>;
+        vaultConnections?: Array<{
+          id: string;
+          alias: string;
+          provider: string;
+        }>;
       }>(env, principal.tenant, {
         op: "create_consent",
         principal,

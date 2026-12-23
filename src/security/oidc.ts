@@ -186,7 +186,9 @@ export async function federate(
   )
     throw new HttpError(
       403,
-      wantsRelease ? "release_trust_not_configured" : "ambiguous_workload_trust",
+      wantsRelease
+        ? "release_trust_not_configured"
+        : "ambiguous_workload_trust",
     );
 
   let payload: JWTPayload;

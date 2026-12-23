@@ -27,9 +27,7 @@ function isCompanionProvider(config: VaultConfig): config is Extract<
   VaultConfig,
   {
     type:
-      | "bitwarden-password-manager"
-      | "onepassword-service-account"
-      | "lastpass";
+      "bitwarden-password-manager" | "onepassword-service-account" | "lastpass";
   }
 > {
   return (

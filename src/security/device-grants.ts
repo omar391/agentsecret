@@ -52,7 +52,11 @@ export interface DeviceGrant {
    */
   configure?: ConfigureGrant;
   /** What this login created through `secrets:configure`, newest last (bounded). */
-  created?: Array<{ kind: "alias" | "vault_connection"; name: string; at: number }>;
+  created?: Array<{
+    kind: "alias" | "vault_connection";
+    name: string;
+    at: number;
+  }>;
 }
 
 /** Stored under `device-refresh:<hash>` for each refresh token a family has issued. */
