@@ -128,6 +128,10 @@ The MIT-licensed standalone CLI (`bin/agentsecret.js`, built to
 over HTTP with DPoP. A ready-to-use agent skill ships in
 `skills/agentsecret-cli`.
 
+On Macs with Apple silicon, `agentsecret daemon` runs a separate local service that
+adds AI keys to requests under grants approved with Touch ID, so programs never
+hold the key. See [docs/mac-daemon.md](docs/mac-daemon.md).
+
 ## Rust supervisor
 
 `native/agentsecret-supervisor` is an MIT-licensed Rust tool that plans and
@@ -153,6 +157,7 @@ of the exact version serving them; see [docs/source-access.md](docs/source-acces
 
 - [docs/source-access.md](docs/source-access.md) — AGPL section 13 source access
 - [docs/cli-release.md](docs/cli-release.md) — verifying an attested CLI release
+- [docs/mac-daemon.md](docs/mac-daemon.md) — the Mac daemon: install, use and limits
 
 ## Checks
 
