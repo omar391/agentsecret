@@ -14,7 +14,12 @@ It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 
 ## Install
 
-Use a published release. A build made on this Mac has no independent hash to compare with.
+For the first time, follow the short list in [mac-daemon-acceptance.md](mac-daemon-acceptance.md).
+
+**Which hash to trust.** The admin command holds the SHA-256 of `cli.mjs`, so that hash must come from somewhere your agents cannot change. The release page is not such a place: an agent that uses your GitHub login could replace both the file and the hash shown there.
+
+- **Published release:** in your phone's browser, open <https://github.com/omar391/agentsecret/attestations> and the entry for the release. Check that "Commit" is the reviewed commit and that "Workflow File" is `.github/workflows/cli-release.yml`. Under "Subjects", use the SHA-256 shown for `cli.mjs`. The commit matters: an agent with your login could also have another commit built and attested.
+- **Local build:** no independent hash exists. Whoever could change the source or the build on this Mac could change the result. Use a local build only with one low-value key that has a hard spending limit at the provider.
 
 You need three files in one folder, here `/Users/Shared/agentsecret`:
 
@@ -31,7 +36,7 @@ You also need:
 
 Run the admin command from a separate admin account if you have one. Programs in your daily account cannot see or change that account's terminal. If you use your daily account, stop your agents first.
 
-1. On a page your agents do not control, open this document in the release and copy the command below. Replace `HASH_OF_CLI_MJS` with the SHA-256 that the release page shows for `cli.mjs`, and `ACCOUNT` with the account that will use the daemon.
+1. Copy the command below from this document at the reviewed commit. Replace `HASH_OF_CLI_MJS` with the SHA-256 from the attestation, read on your phone as described above, and `ACCOUNT` with the account that will use the daemon.
 
    `agentsecret daemon install --files /Users/Shared/agentsecret --owner ACCOUNT` prints the same command filled in, and changes nothing. If you use that print, compare all of it with this one, not only the hashes. Add `--dry-run` to see every step.
 
