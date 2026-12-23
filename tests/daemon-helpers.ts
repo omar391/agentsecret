@@ -175,6 +175,7 @@ export function fakeBws(folder: string): string {
     `#!/bin/sh
 echo run >> "${folder}/bws-runs"
 mkdir "${folder}/bws-busy" 2>/dev/null || echo overlap >> "${folder}/bws-overlaps"
+echo "$TMPDIR" > "${folder}/bws-tmpdir"
 trap 'rmdir "${folder}/bws-busy" 2>/dev/null' EXIT
 [ -e "${folder}/bws-slow" ] && sleep 0.3
 if [ "$BWS_ACCESS_TOKEN" != "${VAULT_TOKEN}" ]; then echo "bad token $BWS_ACCESS_TOKEN" >&2; exit 1; fi

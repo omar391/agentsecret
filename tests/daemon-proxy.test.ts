@@ -30,6 +30,10 @@ test("a granted call gets the key added and only safe headers passed on", async 
   try {
     const token = await granted(r);
     assert.equal(
+      readFileSync(join(r.folder, "bws-tmpdir"), "utf8").trim(),
+      join(r.options.stateDir, "tmp"),
+    );
+    assert.equal(
       readFileSync(join(r.options.clientDir, "main"), "utf8"),
       token,
     );

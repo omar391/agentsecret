@@ -6,6 +6,7 @@
  */
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 /** What any grant kind may ask of the vault. */
 export interface Vault {
@@ -128,6 +129,8 @@ export class BwsVault implements Vault {
             maxBuffer: 256 * 1024,
             env: {
               HOME: home,
+              // Without this, programs fall back to a folder that outlives an uninstall.
+              TMPDIR: join(home, "tmp"),
               PATH: "/usr/bin:/bin",
               BWS_ACCESS_TOKEN: token,
               ...(server ? { BWS_SERVER_URL: server } : {}),

@@ -124,6 +124,7 @@ export function serve(): void {
   if (process.getuid!() === 0)
     throw new Error("The daemon must not run as root.");
   process.umask(0o077);
+  process.env.TMPDIR = join(ROOT, "state/tmp"); // never the per-user folder macOS keeps
   process.on("SIGTERM", () => process.exit(0));
   process.on("uncaughtException", (error) => {
     // The message could hold request data, so log only its type and place.

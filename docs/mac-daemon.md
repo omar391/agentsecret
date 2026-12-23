@@ -70,6 +70,8 @@ chmod 700 node bws; env -i PATH="$PATH" TERM="${TERM:-dumb}" $d/node $d/cli.mjs 
 /usr/bin/sudo -k /Library/AgentSecret/bin/node /Library/AgentSecret/app/cli.mjs daemon uninstall
 ```
 
+The command removes the token first and can be run again if it was interrupted. macOS keeps a small folder of its own caches for the removed user under `/private/var/folders` and protects it even from root; the uninstall names it and goes on. The daemon stores nothing there.
+
 If an install stopped half-way, that program may be missing. Then `agentsecret daemon uninstall --files <folder>` prints a command that uses checked copies instead. Afterwards, revoke the machine account's token in Bitwarden, and remove the base URLs from your programs: once the daemon is gone, any program can take its port and receive what they send.
 
 ### Node updates
