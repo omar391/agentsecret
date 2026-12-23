@@ -1,0 +1,144 @@
+/** The approval page: shows the exact text, asks for the passkey, and reports the result. */
+import type { RequestListener } from "node:http";
+import { addCandidate, enrolmentChallenge } from "./enrolment";
+import type { GrantBook } from "./grants";
+import type { AuditLog } from "./ledger";
+import { challengeFor, verifyCreation, type Passkey } from "./passkey";
+
+const MAX_BODY_BYTES = 20_000;
+
+const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>AgentSecret approval</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui;max-width:42rem;margin:3rem auto;padding:0 1rem}
+pre{background:#8882;padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere}button{font:inherit;padding:.6rem 1rem}strong{font-size:1.6rem;letter-spacing:.05em}</style>
+<h1 id="title">AgentSecret</h1><p id="help"></p><pre id="text" hidden></pre>
+<button id="go" hidden></button><p id="say" role="status"></p><script src="/page.js"></script></html>`;
+
+const SCRIPT = `"use strict";
+const $ = (id) => document.getElementById(id);
+const encode = (data) => btoa(String.fromCharCode(...new Uint8Array(data))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+const decode = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+const api = "/api" + location.pathname;
+const call = async (body) => {
+  const reply = await (await fetch(api, body && { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+  if (reply.error) throw new Error(reply.error);
+  return reply;
+};
+const enrol = async (view) => {
+  const made = await navigator.credentials.create({ publicKey: {
+    challenge: decode(view.challenge), rp: { id: "localhost", name: "AgentSecret on this Mac" },
+    user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "agentsecret", displayName: "AgentSecret on this Mac" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }], attestation: "none",
+    authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "preferred", userVerification: "required" } } });
+  const { checkCode } = await call({ credentialId: made.id, clientDataJSON: encode(made.response.clientDataJSON), publicKey: encode(made.response.getPublicKey()) });
+  $("say").textContent = "Type this code into the admin install window: ";
+  $("say").append(Object.assign(document.createElement("strong"), { textContent: checkCode }));
+};
+const approve = async (view) => {
+  const signed = await navigator.credentials.get({ publicKey: { challenge: decode(view.challenge), rpId: "localhost", userVerification: "required",
+    allowCredentials: [{ type: "public-key", id: decode(view.credentialId), transports: ["internal"] }] } });
+  await call({ text: view.text, credentialId: signed.id, authenticatorData: encode(signed.response.authenticatorData),
+    clientDataJSON: encode(signed.response.clientDataJSON), signature: encode(signed.response.signature) });
+  $("say").textContent = "Approved. You can close this page.";
+};
+const fail = (error) => { $("say").textContent = "Not done: " + error.message; };
+call().then((view) => {
+  const enrolling = location.pathname === "/enrol";
+  $("title").textContent = enrolling ? "Create the approval passkey" : "Approve this grant?";
+  $("help").textContent = enrolling ? "Do this only while you are running the AgentSecret admin install yourself." : "Read every line. Approve only if you asked for this.";
+  if (view.text) { $("text").textContent = view.text; $("text").hidden = false; }
+  const button = $("go");
+  button.textContent = enrolling ? "Create passkey with Touch ID" : "Approve with Touch ID";
+  button.hidden = false;
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await (enrolling ? enrol(view) : approve(view)); button.hidden = true; } catch (error) { fail(error); button.disabled = false; }
+  };
+}).catch(fail);`;
+
+const HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-resource-policy": "same-origin",
+};
+
+export function createPage(options: {
+  origin: string;
+  configDir: string;
+  stateDir: string;
+  grants: GrantBook;
+  audit: AuditLog;
+  passkey: () => Passkey | null;
+  now: () => number;
+}): RequestListener {
+  const { origin, configDir, stateDir, grants, audit, passkey, now } = options;
+  const host = new URL(origin).host;
+  return async (request, response) => {
+    const send = (status: number, type: string, body: string) => {
+      response.writeHead(status, {
+        ...HEADERS,
+        "content-type": `${type}; charset=utf-8`,
+      });
+      response.end(body);
+    };
+    const json = (status: number, value: unknown) =>
+      send(status, "application/json", JSON.stringify(value));
+    const { method, url = "" } = request;
+    if (request.headers.host !== host)
+      return json(403, { error: "host_refused" });
+    const grantId = /^\/api\/grant\/([0-9a-f]{32})$/.exec(url)?.[1];
+    let grantName: string | undefined;
+    try {
+      if (method === "GET") {
+        if (url === "/enrol" || /^\/grant\/[0-9a-f]{32}$/.test(url))
+          return send(200, "text/html", PAGE);
+        if (url === "/page.js") return send(200, "text/javascript", SCRIPT);
+        if (url === "/api/enrol")
+          return json(200, { challenge: enrolmentChallenge(configDir, now()) });
+        if (grantId) {
+          const { id, text } = grants.proposal(grantId);
+          return json(200, {
+            text,
+            challenge: challengeFor(id, text),
+            credentialId: passkey()?.credentialId,
+          });
+        }
+        return json(404, { error: "not_found" });
+      }
+      if (method !== "POST" || request.headers.origin !== origin)
+        return json(403, { error: "origin_refused" });
+      let body = "";
+      for await (const chunk of request) {
+        body += chunk;
+        if (body.length > MAX_BODY_BYTES) throw new Error("body_too_large");
+      }
+      const input = JSON.parse(body) as Record<string, string>;
+      if (url === "/api/enrol") {
+        const candidate = verifyCreation(input, {
+          origin,
+          challenge: enrolmentChallenge(configDir, now()),
+        });
+        const checkCode = addCandidate(stateDir, candidate);
+        audit.write({ event: "passkey_offered" });
+        return json(200, { checkCode });
+      }
+      if (grantId) {
+        grantName = grants.proposal(grantId).name;
+        grants.approve(grantId, input);
+        audit.write({ event: "grant_approved", grant: grantName });
+        return json(200, { approved: true });
+      }
+      return json(404, { error: "not_found" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      const code = /^[a-z_]{1,40}$/.test(message) ? message : "request_invalid";
+      if (method === "POST" && grantName)
+        audit.write({ event: "grant_refused", grant: grantName, reason: code });
+      if (!response.headersSent) json(400, { error: code });
+    }
+  };
+}

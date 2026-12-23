@@ -1,0 +1,224 @@
+/** Puts the parts together. It opens no ports itself, so tests and launchd can supply them. */
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import type { RequestListener } from "node:http";
+import type { Socket } from "node:net";
+import { join } from "node:path";
+import { VERSION } from "../../src/version";
+import { readPasskey } from "./enrolment";
+import { GrantBook } from "./grants";
+import { AuditLog, Usage } from "./ledger";
+import { createPage } from "./page";
+import { aiKeyKind, PROVIDERS, type Provider } from "./providers";
+import { createProxy } from "./proxy";
+import { BwsVault, type Vault } from "./vault";
+
+export interface DaemonOptions {
+  /** Written by root, read by the daemon. */
+  configDir: string;
+  /** Private to the daemon. */
+  stateDir: string;
+  /** Written by the daemon, readable by the owner's account. */
+  clientDir: string;
+  bws: string;
+  bwsServer?: string;
+  ownerUid: number;
+  pagePort: number;
+  proxyPort: number;
+  providers?: Record<string, Provider>;
+  now?: () => number;
+  /** The user behind a control connection. Unknown callers must throw or return another ID. */
+  peerUid?: (socket: Socket) => number;
+}
+
+export interface Daemon {
+  page: RequestListener;
+  proxy: RequestListener;
+  control: (socket: Socket) => void;
+  command(input: Record<string, unknown>): Promise<unknown>;
+  localToken(name: string): string;
+  grants: GrantBook;
+  usage: Usage;
+  vault: Vault;
+}
+
+const MAX_COMMAND_BYTES = 16 * 1024;
+
+export function createDaemon(options: DaemonOptions): Daemon {
+  const { configDir, stateDir, clientDir, pagePort, proxyPort } = options;
+  const now = options.now ?? Date.now;
+  const providers = options.providers ?? PROVIDERS;
+  const origin = `http://localhost:${pagePort}`;
+  const passkey = () => readPasskey(configDir);
+  const audit = new AuditLog(join(stateDir, "audit.jsonl"), now);
+  const usage = new Usage(join(stateDir, "usage.json"), now);
+  const vault = new BwsVault({
+    bws: options.bws,
+    tokenFile: join(configDir, "bws-token"),
+    home: stateDir,
+    server: options.bwsServer,
+    now,
+  });
+
+  // Local tokens come from one private key and the grant's ID, so there is no token list to steal.
+  const keyFile = join(stateDir, "local-token-key");
+  if (!existsSync(keyFile))
+    writeFileSync(keyFile, randomBytes(32), { mode: 0o600, flag: "wx" });
+  const tokenKey = readFileSync(keyFile);
+  if (tokenKey.length !== 32) throw new Error("token_key_damaged");
+  const tokenOf = (grantId: string) =>
+    `aslocal-${createHmac("sha256", tokenKey).update(grantId).digest("hex")}`;
+
+  /** Keep one token file per live grant, and no others. */
+  const syncTokens = () => {
+    const live = new Map(
+      grants.list().map((grant) => [grant.name, tokenOf(grant.id)]),
+    );
+    for (const name of readdirSync(clientDir))
+      if (!live.has(name)) rmSync(join(clientDir, name), { force: true });
+    for (const [name, token] of live)
+      writeFileSync(join(clientDir, name), token, { mode: 0o600 });
+  };
+  const grants: GrantBook = new GrantBook({
+    file: join(stateDir, "grants.json"),
+    origin,
+    kinds: { "ai-key": aiKeyKind(providers, vault) },
+    passkey,
+    now,
+    changed: () => syncTokens(),
+  });
+  syncTokens();
+
+  const digest = (text: string) => createHash("sha256").update(text).digest();
+  const grantFor = (token: string) => {
+    const wanted = digest(token);
+    const found = grants.find((grant) =>
+      timingSafeEqual(digest(tokenOf(grant.id)), wanted),
+    );
+    if (!found) throw new Error("token_refused");
+    return found;
+  };
+
+  const commands: Record<string, (input: Record<string, unknown>) => unknown> =
+    {
+      status: () => ({
+        version: VERSION,
+        pid: process.pid,
+        passkey: Boolean(passkey()),
+        grants: grants.list().length,
+        proxy: `http://127.0.0.1:${proxyPort}`,
+        page: origin,
+      }),
+      "grant.propose": async (input) => {
+        const { id, name, text } = await grants.propose(input);
+        audit.write({ event: "grant_requested", grant: name });
+        return { id, text, url: `${origin}/grant/${id}` };
+      },
+      "grant.state": ({ id }) => ({
+        state: grants.list().some((grant) => grant.id === id)
+          ? "approved"
+          : grants.proposal(String(id)) && "waiting",
+      }),
+      "grant.list": () =>
+        grants.list().map((grant) => ({
+          name: grant.name,
+          kind: grant.kind,
+          text: grant.text,
+          perDay: grant.perDay,
+          usedToday: usage.today(grant.id),
+          expiresAt: grant.expiresAt,
+          tokenFile: join(clientDir, grant.name),
+        })),
+      "grant.revoke": ({ name }) => {
+        grants.revoke(name);
+        vault.forget();
+        audit.write({ event: "grant_revoked", grant: String(name) });
+        return { revoked: name };
+      },
+      audit: () => audit.recent(),
+    };
+  const command = async (input: Record<string, unknown>) => {
+    if (
+      typeof input?.command !== "string" ||
+      !Object.hasOwn(commands, input.command)
+    )
+      throw new Error("command_unknown");
+    return commands[input.command]!(input);
+  };
+
+  /** One JSON line in, one JSON line out. The kernel tells us who is calling. */
+  const control = (socket: Socket) => {
+    socket.on("error", () => {});
+    let caller = -1;
+    try {
+      caller = options.peerUid?.(socket) ?? -1;
+    } catch {
+      /* stays unknown */
+    }
+    if (caller !== options.ownerUid && caller !== 0) {
+      audit.write({ event: "caller_refused" });
+      socket.end(`${JSON.stringify({ error: "caller_refused" })}\n`);
+      return;
+    }
+    socket.setTimeout(30_000, () => socket.destroy());
+    let text = "";
+    let answered = false;
+    socket.setEncoding("utf8").on("data", async (chunk: string) => {
+      if (answered) return;
+      text += chunk;
+      if (text.length > MAX_COMMAND_BYTES) return void socket.destroy();
+      if (!text.includes("\n")) return;
+      answered = true;
+      let reply: unknown;
+      try {
+        reply = {
+          ok: await command(JSON.parse(text.slice(0, text.indexOf("\n")))),
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        reply = {
+          error: /^[a-z_]{1,40}$/.test(message) ? message : "request_invalid",
+        };
+      }
+      socket.end(`${JSON.stringify(reply)}\n`);
+    });
+  };
+
+  audit.write({ event: "started" });
+  return {
+    page: createPage({
+      origin,
+      configDir,
+      stateDir,
+      grants,
+      audit,
+      passkey,
+      now,
+    }),
+    proxy: createProxy({
+      port: proxyPort,
+      providers,
+      vault,
+      usage,
+      audit,
+      grantFor,
+    }),
+    control,
+    command,
+    grants,
+    usage,
+    vault,
+    localToken: (name) => tokenOf(grants.active(name).id),
+  };
+}
