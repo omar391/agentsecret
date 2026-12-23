@@ -158,6 +158,7 @@ of the exact version serving them; see [docs/source-access.md](docs/source-acces
 - [docs/source-access.md](docs/source-access.md) — AGPL section 13 source access
 - [docs/cli-release.md](docs/cli-release.md) — verifying an attested CLI release
 - [docs/mac-daemon.md](docs/mac-daemon.md) — the Mac daemon: install, use and limits
+- [docs/mac-daemon-acceptance.md](docs/mac-daemon-acceptance.md) — trying the Mac daemon out with fake secrets
 
 ## Checks
 
