@@ -126,17 +126,16 @@ export function claimSockets(
 ): Record<(typeof SOCKET_NAMES)[number], number> {
   if (portsLost(stateDir)) throw new Error("ports_lost");
   ffi(); // a Node without it says nothing about the ports
+  let fds: (string | number)[][];
   try {
-    const fds = SOCKET_NAMES.map((name) => [
-      name,
-      launchdSocket(name, library),
-    ]);
-    prepareMark(stateDir);
-    return Object.fromEntries(fds);
+    fds = SOCKET_NAMES.map((name) => [name, launchdSocket(name, library)]);
   } catch (error) {
     markPortsLost(stateDir);
     throw error;
   }
+  // Outside the try: failing to write this says nothing about the ports.
+  prepareMark(stateDir);
+  return Object.fromEntries(fds);
 }
 
 /** `daemon serve`: only launchd starts this, as the hidden user. */

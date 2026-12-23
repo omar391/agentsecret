@@ -401,6 +401,28 @@ test(
   },
 );
 
+test(
+  "a spare file that cannot be written stops the daemon, but does not mark good ports as lost",
+  { skip },
+  () => {
+    const folder = mkdtempSync(join(tmpdir(), "asd-"));
+    SOCKET_NAMES.forEach(
+      (name, i) => (process.env[`FAKE_${name}`] = String(100 + i)),
+    );
+    try {
+      const library = fakeLibrary(folder);
+      mkdirSync(join(folder, "ports-lost.spare")); // a folder in its place cannot be written as a file
+      assert.throws(() => claimSockets(folder, library), /EISDIR/);
+      assert.equal(portsLost(folder), false);
+      rmSync(join(folder, "ports-lost.spare"), { recursive: true });
+      assert.equal(claimSockets(folder, library).PageV4, 100);
+    } finally {
+      for (const name of SOCKET_NAMES) delete process.env[`FAKE_${name}`];
+      rmSync(folder, { recursive: true, force: true });
+    }
+  },
+);
+
 test("without launchd there are no sockets to serve on", { skip }, () => {
   assert.throws(() => launchdSocket("PageV4"), /launchd_socket_missing/);
 });
