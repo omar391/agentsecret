@@ -6,32 +6,75 @@ It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 
 ## How it works
 
-- **Grants.** A program asks; you read the exact text on `http://localhost:47640` and approve with Touch ID. The signature covers the secret, provider, allowed calls, daily limit and end date. The daemon checks it again whenever it uses the grant.
+- **Grants.** A program asks; you read the exact text on the daemon's own page and approve with Touch ID. The signature covers the secret, provider, allowed calls, daily limit and end date. The daemon checks it again whenever it uses the grant.
 - **AI proxy.** Programs use `http://127.0.0.1:47641` as the base URL and a local token as the API key. Replies stream through as they arrive.
+- **The page's address** is a random name such as `http://3f…c1.localhost:47640`. Root picks it at install, so no program can prepare that address beforehand by leaving a script or cache in your browser. If launchd ever lets go of the ports (a reinstall, or an update that changes the service definition), you get a new address and create a new passkey.
 - **Ports.** launchd owns both ports and the control socket and keeps them open while the daemon restarts.
 - **Who can write what.** Programs, settings, the passkey and the Bitwarden token belong to root. The daemon can read them but not change them.
 
 ## Install
 
-You need the official Node 26.15.1 (`node-v26.15.1-darwin-arm64`, file `bin/node`) and `bws` 2.1.0 (`bws-aarch64-apple-darwin-2.1.0.zip`). Their SHA-256 values are pinned in `cli/daemon/paths.ts`. You also need a Secrets Manager machine account that can read one project and nothing else.
+Use a published release. A build made on this Mac has no independent hash to compare with.
 
-1. Get `cli.mjs` and verify it as described in [cli-release.md](cli-release.md).
-2. Run it without sudo. It changes nothing and prints one admin command:
+You need three files in one folder, here `/Users/Shared/agentsecret`:
 
-   ```sh
-   node cli.mjs daemon install --node <path to node> --bws <path to bws>
-   ```
+| File      | Where from                                                              |
+| --------- | ----------------------------------------------------------------------- |
+| `cli.mjs` | The release. Verify it as described in [cli-release.md](cli-release.md) |
+| `node`    | `bin/node` from the official `node-v26.15.1-darwin-arm64` archive       |
+| `bws`     | The official `bws-aarch64-apple-darwin-2.1.0.zip`                       |
 
-   Add `--dry-run` to see every step.
+You also need:
 
-3. Compare the `cli.mjs` hash in that command with the release, on a page your agents do not control. Then run the command in your own terminal.
-4. Paste the machine-account token when asked. It is not shown.
-5. Open the page it names, create the passkey, and type the code from the page into the terminal.
-6. Run `sudo -k`, and clear the token from your clipboard.
+- **A Secrets Manager machine account** that can read one project and nothing else.
+- **A provider key made only for this Mac, with a hard spending limit set at the provider.** This is required: the daemon's daily limit counts calls, not money.
 
-Stop your agents during steps 3 to 6. See "What it does not stop".
+Run the admin command from a separate admin account if you have one. Programs in your daily account cannot see or change that account's terminal. If you use your daily account, stop your agents first.
 
-`daemon update` works the same way. Add `--new-token` or `--new-passkey` to replace those; a new passkey ends every grant. `daemon uninstall` prints the command that removes everything. Revoke the machine account's token in Bitwarden afterwards.
+1. On a page your agents do not control, open this document in the release and copy the command below. Replace `HASH_OF_CLI_MJS` with the SHA-256 that the release page shows for `cli.mjs`, and `ACCOUNT` with the account that will use the daemon.
+
+   `agentsecret daemon install --files /Users/Shared/agentsecret --owner ACCOUNT` prints the same command filled in, and changes nothing. If you use that print, compare all of it with this one, not only the hashes. Add `--dry-run` to see every step.
+
+2. Run it. It always asks for the password and leaves no sudo ticket behind.
+
+```sh
+/usr/bin/sudo -k /bin/bash -c 'set -eu; umask 077; export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+d=$(mktemp -d /var/root/agentsecret.XXXXXX); trap "rm -rf $d" EXIT
+for f in node bws cli.mjs; do cp "$1/$f" $d/$f; done; shift; cd $d
+printf "%s\n" "7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470  node" "2ab334434f09c1d4f3dcd4266661208cfc317c246fae02896163a1d93633aff8  bws" "HASH_OF_CLI_MJS  cli.mjs" | shasum -a 256 -c -
+chmod 700 node bws; env -i PATH="$PATH" TERM="${TERM:-dumb}" $d/node $d/cli.mjs daemon "$@"' agentsecret /Users/Shared/agentsecret install --owner ACCOUNT
+```
+
+3. Read what it prints: the account, the Bitwarden server, the versions and the hashes. Stop with Ctrl-C if anything is wrong or if it warns about the server.
+4. Paste the machine-account token. It is not shown. Then clear your clipboard.
+5. In the account that will use the daemon, open exactly the address the admin window prints. `agentsecret daemon status` shows it there too, for copying; compare it with the admin window.
+6. Create the passkey, keep the page open, and type its code into the admin window.
+
+For a Bitwarden server other than the default, such as `https://vault.bitwarden.eu`, add `--bws-server` and the address at the end.
+
+### Update
+
+Add `--new-token` or `--new-passkey` at the end to replace those. A new passkey ends every grant.
+
+```sh
+/usr/bin/sudo -k /bin/bash -c 'set -eu; umask 077; export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+d=$(mktemp -d /var/root/agentsecret.XXXXXX); trap "rm -rf $d" EXIT
+for f in node bws cli.mjs; do cp "$1/$f" $d/$f; done; shift; cd $d
+printf "%s\n" "7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470  node" "2ab334434f09c1d4f3dcd4266661208cfc317c246fae02896163a1d93633aff8  bws" "HASH_OF_CLI_MJS  cli.mjs" | shasum -a 256 -c -
+chmod 700 node bws; env -i PATH="$PATH" TERM="${TERM:-dumb}" $d/node $d/cli.mjs daemon "$@"' agentsecret /Users/Shared/agentsecret update
+```
+
+### Uninstall
+
+```sh
+/usr/bin/sudo -k /Library/AgentSecret/bin/node /Library/AgentSecret/app/cli.mjs daemon uninstall
+```
+
+If an install stopped half-way, that program may be missing. Then `agentsecret daemon uninstall --files <folder>` prints a command that uses checked copies instead. Afterwards, revoke the machine account's token in Bitwarden, and remove the base URLs from your programs: once the daemon is gone, any program can take its port and receive what they send.
+
+### Node updates
+
+The daemon calls two system functions through Node's experimental `node:ffi`, so Node is pinned. When the pin in `cli/daemon/paths.ts` changes, run `tests/daemon-service.test.ts` with the new Node on a Mac before release.
 
 ## Use
 
@@ -43,15 +86,22 @@ export OPENAI_API_KEY="$(cat /Library/AgentSecret/client/openai-main)"
 
 For Anthropic, set `ANTHROPIC_BASE_URL=http://127.0.0.1:47641`. For OpenRouter the base URL ends in `/api/v1`. `daemon grants`, `daemon revoke --name <name>` and `daemon audit` show and end access. None of them prints a secret.
 
-The daily limit counts calls, not money. It counts a call before it is sent and never gives it back. Set a spending limit at the provider as well, on a key made only for this Mac.
+The daily limit counts a call before it is sent and never gives it back. Days are in UTC. If the clock jumps ahead and is then set back, the count stays on the later day until that day has passed.
+
+The daemon rereads a key every 10 minutes. If Bitwarden cannot be reached, or the secret is gone, it goes on with the key it has until a read works or it restarts. To stop a key at once, revoke the grant or the key at the provider.
+
+Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value.
 
 ## What it does not stop
 
 - **Any program running as you can use what you granted**, up to the daily limit. macOS cannot tell your programs apart. They cannot take the key, widen a grant or add a passkey.
-- **A program that controls your terminal or browser** can show you false text. It could print a different admin command, imitate a password prompt, or open a real approval you did not ask for. Read the text before you touch the sensor; Touch ID itself names only "localhost".
-- **During the install**, a program running as you may be able to read what you type or paste in the terminal, including the token and your password. That is why agents should be stopped.
+- **A program that controls your terminal or browser** can show you false text. It could print a different admin command, imitate a password prompt, or open a real approval you did not ask for. Read the text before you touch the sensor; Touch ID itself names only the page's address.
+- **During an install from your daily account**, a program running as you may be able to read what you type or paste in the terminal, including the token and your password. That is why a separate admin account is better.
+- **An address other than the printed one.** An old or false page, for example at plain `localhost:47640`, can show anything. It cannot approve a grant, but it could show a false code during the install.
+- **A start without the daemon.** If the Mac was started in a way that leaves out added services, such as safe mode, launchd may not have held the ports. A new passkey alone does not help then: uninstall and install again before you approve anything.
 - **The passkey is not proven to be a Touch ID key.** Browsers do not vouch for that. The code you type proves only that it is the key made on the page you saw.
 - **Anything with admin rights** gets everything the daemon holds.
 - **FileVault is not required.** Without it, someone who takes the Mac can read the Bitwarden token from the disk. Limit the machine account to one project, and revoke its token if the Mac is lost.
 - **Prompts and replies** pass through the daemon but are never logged. The log holds the time, grant name, result and duration.
-- **A provider that transforms a key** before repeating it could still reveal it. The proxy stops a reply that contains the key as it is.
+- **What the provider stores.** Some calls let the provider keep prompts, files or replies. A granted program can use those options, and the daemon does not check request bodies.
+- **A provider that transforms a key** before repeating it, for example as Base64, could still reveal it. The proxy stops only a reply that contains the key as it is.
