@@ -17,18 +17,28 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { VERSION } from "../../src/version";
+import { FILES, hashesIn } from "./bootstrap";
+import {
+  newPageHost,
+  pageOrigin,
+  readConfig,
+  type DaemonConfig,
+} from "./config";
 import {
   closeEnrolment,
   openEnrolment,
-  pickCandidate,
-  readJson,
+  expectPasskey,
   savePasskey,
+  takePasskey,
 } from "./enrolment";
 import {
   ACCOUNT,
   ACCOUNT_NOTE,
+  BWS,
   CONTROL_SOCKET,
   LABEL,
+  NODE,
   PAGE_PORT,
   PLIST,
   PROXY_PORT,
@@ -185,6 +195,44 @@ export interface InstallInput {
   token: string;
 }
 
+/** The account that will use the daemon. Always named, never guessed from whoever ran sudo. */
+export function ownerAccount(name: string | undefined): Owner {
+  if (!name || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(name))
+    throw new Error(
+      "Name the account that will use the daemon: --owner <account>.",
+    );
+  const uid = Number(quiet("/usr/bin/id", ["-u", name]).stdout.trim() || NaN);
+  if (!Number.isInteger(uid) || uid < 501)
+    throw new Error(`There is no ordinary account named ${name}.`);
+  return { uid, name };
+}
+
+/** What root is about to set up, shown before the token is asked for. */
+export function summary(
+  owner: Owner,
+  bwsServer: string | undefined,
+  from: string,
+): string[] {
+  const hashes = hashesIn(from);
+  const versions = { node: NODE.version, bws: BWS.version, "cli.mjs": VERSION };
+  return [
+    "Check every line. Press Ctrl-C to stop; nothing has changed yet.",
+    `  Account that may use the daemon: ${owner.name} (${owner.uid})`,
+    `  Bitwarden server: ${bwsServer ?? "bitwarden.com (Bitwarden's default)"}`,
+    ...(bwsServer
+      ? [
+          "  WARNING: this is NOT Bitwarden's default server. It will receive the token you type.",
+          "  Go on only if you run this server or use bitwarden.eu on purpose.",
+        ]
+      : []),
+    ...FILES.map(
+      (name) => `  ${name} ${versions[name]}  SHA-256 ${hashes[name]}`,
+    ),
+  ];
+}
+
+const configText = (config: DaemonConfig) => JSON.stringify(config);
+
 function copyPrograms(admin: Admin, from: string): void {
   for (const [source, target] of [
     ["node", "bin/node"],
@@ -199,10 +247,8 @@ function copyPrograms(admin: Admin, from: string): void {
   }
 }
 
-export function install(
-  admin: Admin,
-  { from, owner, bwsServer, token }: InstallInput,
-): number {
+/** Stop before anything is asked or changed if this Mac is not ready for an install. */
+export function checkFree(): void {
   const existing = existingParts();
   if (existing.length)
     throw new Error(
@@ -210,6 +256,13 @@ export function install(
     );
   const busy = busyPorts();
   if (busy.length) throw new Error(`Port in use: ${busy.join(", ")}.`);
+}
+
+export function install(
+  admin: Admin,
+  { from, owner, bwsServer, token }: InstallInput,
+): void {
+  checkFree();
   const id = freeId();
 
   admin.say(`1. Programs, owned by root, in ${ROOT}`);
@@ -227,6 +280,7 @@ export function install(
       `/${record}/${ACCOUNT}`,
       ...pair,
     );
+  create("Groups", "RealName", ACCOUNT_NOTE); // first, so uninstall knows a half-made one
   create("Groups", "PrimaryGroupID", String(id));
   create("Groups", "Password", "*");
   create("Users", "RealName", ACCOUNT_NOTE);
@@ -271,9 +325,11 @@ export function install(
       admin.run("/bin/chmod", "+a", rule, `${ROOT}/${folder}`);
   admin.write(
     `${ROOT}/config/config.json`,
-    JSON.stringify({
+    configText({
       ownerUid: owner.uid,
-      ...(bwsServer ? { bwsServer } : {}),
+      ownerName: owner.name,
+      bwsServer,
+      pageHost: newPageHost(),
     }),
     0o640,
     id,
@@ -283,7 +339,6 @@ export function install(
   admin.say("4. Service, started by launchd, which owns its ports");
   admin.write(PLIST, launchdPlist(), 0o644);
   admin.run("/bin/launchctl", "bootstrap", "system", PLIST);
-  return id;
 }
 
 /** Let one named account into a folder and read the files that appear in it. */
@@ -292,32 +347,45 @@ export const accessRules = (account: string) => [
   `user:${account} allow read,file_inherit,only_inherit`,
 ];
 
+/** Whether launchd has held the ports all along and can go on doing so through an update. */
+export const portsStayHeld = (): boolean =>
+  existsSync(PLIST) &&
+  readFileSync(PLIST, "utf8") === launchdPlist() &&
+  quiet("/bin/launchctl", ["print", `system/${LABEL}`]).status === 0;
+
+/**
+ * Replace the programs. If the ports were or will be free for even a moment, another program could
+ * have served the page's address, so that address and its passkey are given up for new ones.
+ * Returns whether a new passkey is needed.
+ */
 export function update(
   admin: Admin,
-  { from, token }: { from: string; token?: string },
-): void {
-  if (!existsSync(`${ROOT}/config/config.json`))
-    throw new Error("The daemon is not installed.");
+  input: { from: string; token?: string; config: DaemonConfig; held: boolean },
+): boolean {
+  const { from, token, config, held } = input;
+  const gid = admin.dry ? 0 : lstatSync(`${ROOT}/config`).gid;
   admin.say("1. Replace the programs");
   copyPrograms(admin, from);
-  if (token)
-    admin.write(
-      `${ROOT}/config/bws-token`,
-      token,
-      0o640,
-      lstatSync(`${ROOT}/config`).gid,
-    );
+  if (token) admin.write(`${ROOT}/config/bws-token`, token, 0o640, gid);
   admin.say("2. Restart");
-  if (existsSync(PLIST) && readFileSync(PLIST, "utf8") === launchdPlist()) {
-    admin.run("/bin/launchctl", "kickstart", "-k", `system/${LABEL}`); // launchd keeps the ports
-    return;
+  if (held) {
+    admin.run("/bin/launchctl", "kickstart", "-k", `system/${LABEL}`);
+    return false;
   }
   admin.say(
-    "  The service definition changed, so the ports close for a moment.",
+    "  The ports close for a moment, so the page gets a new address and needs a new passkey.",
   );
   admin.attempt("/bin/launchctl", "bootout", `system/${LABEL}`);
+  admin.run("/bin/rm", "-f", `${ROOT}/config/passkey.json`);
+  admin.write(
+    `${ROOT}/config/config.json`,
+    configText({ ...config, pageHost: newPageHost() }),
+    0o640,
+    gid,
+  );
   admin.write(PLIST, launchdPlist(), 0o644);
   admin.run("/bin/launchctl", "bootstrap", "system", PLIST);
+  return true;
 }
 
 export function uninstall(admin: Admin): void {
@@ -354,8 +422,12 @@ export function uninstall(admin: Admin): void {
   admin.say("3. Remove files and the account");
   admin.run("/bin/rm", "-f", PLIST);
   admin.run("/bin/rm", "-rf", ROOT);
-  for (const kind of ["Users", "Groups"])
-    admin.attempt("/usr/bin/dscl", ".", "-delete", `/${kind}/${ACCOUNT}`);
+  for (const kind of ["Users", "Groups"]) {
+    const path = `/${kind}/${ACCOUNT}`;
+    const entry = quiet("/usr/bin/dscl", [".", "-read", path, "RealName"]);
+    if (admin.dry || entry.stdout?.includes(ACCOUNT_NOTE))
+      admin.run("/usr/bin/dscl", ".", "-delete", path);
+  }
   if (admin.dry) return;
   const left = existingParts();
   if (left.length) throw new Error(`Still there: ${left.join(", ")}`);
@@ -371,39 +443,44 @@ export function uninstall(admin: Admin): void {
 export async function enrol(
   ask: (question: string) => Promise<string>,
   say: (line: string) => void,
-  { configDir, stateDir }: { configDir: string; stateDir: string } = {
-    configDir: `${ROOT}/config`,
-    stateDir: `${ROOT}/state`,
-  },
+  places = { configDir: `${ROOT}/config`, stateDir: `${ROOT}/state` },
+  patienceMs = 60_000,
 ): Promise<boolean> {
+  const { configDir, stateDir } = places;
+  const address = `${pageOrigin(readConfig(configDir).pageHost)}/enrol`;
   closeEnrolment(configDir, stateDir);
   openEnrolment(configDir);
   try {
     say(
-      `\nOpen http://localhost:${PAGE_PORT}/enrol in your own browser and create the passkey with Touch ID.`,
+      `\nIn the owner's account, open exactly this address and create the passkey with Touch ID:\n\n  ${address}\n`,
     );
     for (let tries = 0; tries < 5; tries++) {
       const typed = await ask(
-        "Type the code shown on that page (Return alone stops): ",
+        "Keep the page open. Type the code it shows (Return alone stops): ",
       );
       if (!typed.trim()) return false;
       try {
-        savePasskey(configDir, pickCandidate(stateDir, typed));
-        return true;
+        expectPasskey(configDir, typed);
       } catch (error) {
-        if (!(error instanceof Error) || error.message !== "check_code_unknown")
-          throw error;
-        say(
-          "No passkey with that code was offered. Check the page and type it again.",
-        );
+        if ((error as Error).message !== "check_code_invalid") throw error;
+        say("The code has 12 letters and digits.");
+        continue;
       }
+      for (const end = Date.now() + patienceMs; Date.now() < end;) {
+        const passkey = takePasskey(stateDir, typed);
+        if (passkey) {
+          savePasskey(configDir, passkey);
+          say("The passkey is stored.");
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      say(
+        "The page did not offer a passkey with that code. Check that it is open and type the code again.",
+      );
     }
     return false;
   } finally {
     closeEnrolment(configDir, stateDir);
   }
 }
-
-export const installedOwner = () =>
-  (readJson(`${ROOT}/config/config.json`) as { ownerUid?: number } | null)
-    ?.ownerUid;

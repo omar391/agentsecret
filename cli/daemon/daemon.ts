@@ -16,7 +16,8 @@ import type { RequestListener } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { VERSION } from "../../src/version";
-import { readPasskey } from "./enrolment";
+import { pageOrigin } from "./config";
+import { passkeyReader } from "./enrolment";
 import { GrantBook } from "./grants";
 import { AuditLog, Usage } from "./ledger";
 import { createPage } from "./page";
@@ -34,6 +35,8 @@ export interface DaemonOptions {
   bws: string;
   bwsServer?: string;
   ownerUid: number;
+  /** The random name from config.ts. */
+  pageHost: string;
   pagePort: number;
   proxyPort: number;
   providers?: Record<string, Provider>;
@@ -59,8 +62,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const { configDir, stateDir, clientDir, pagePort, proxyPort } = options;
   const now = options.now ?? Date.now;
   const providers = options.providers ?? PROVIDERS;
-  const origin = `http://localhost:${pagePort}`;
-  const passkey = () => readPasskey(configDir);
+  const origin = pageOrigin(options.pageHost, pagePort);
+  const passkey = passkeyReader(configDir);
   const audit = new AuditLog(join(stateDir, "audit.jsonl"), now);
   const usage = new Usage(join(stateDir, "usage.json"), now);
   const vault = new BwsVault({
@@ -171,7 +174,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
       socket.end(`${JSON.stringify({ error: "caller_refused" })}\n`);
       return;
     }
-    socket.setTimeout(30_000, () => socket.destroy());
+    const patience = setTimeout(() => socket.destroy(), 5000);
+    socket.on("close", () => clearTimeout(patience));
     let text = "";
     let answered = false;
     socket.setEncoding("utf8").on("data", async (chunk: string) => {
@@ -180,6 +184,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
       if (text.length > MAX_COMMAND_BYTES) return void socket.destroy();
       if (!text.includes("\n")) return;
       answered = true;
+      clearTimeout(patience);
+      socket.setTimeout(60_000, () => socket.destroy());
       let reply: unknown;
       try {
         reply = {

@@ -6,8 +6,6 @@
  */
 import { createHash, createPublicKey, verify } from "node:crypto";
 
-/** WebAuthn scopes a localhost passkey to the host name only, so the origin check pins the port. */
-const RP_ID = "localhost";
 const USER_PRESENT_AND_VERIFIED = 0x05;
 const CHECK_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTVWXYZ0123456789";
 
@@ -107,7 +105,10 @@ export function verifyAssertion(
     throw new Error("passkey_unknown");
   if (
     authenticator.length < 37 ||
-    !authenticator.subarray(0, 32).equals(sha256(RP_ID))
+    // A passkey belongs to a host name, whatever the port; the origin check above pins the port.
+    !authenticator
+      .subarray(0, 32)
+      .equals(sha256(new URL(expected.origin).hostname))
   )
     throw new Error("site_refused");
   if (

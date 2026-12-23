@@ -27,7 +27,8 @@ import {
   type Daemon,
   type DaemonOptions,
 } from "../cli/daemon/daemon";
-import { openEnrolment, savePasskey } from "../cli/daemon/enrolment";
+import { newPageHost } from "../cli/daemon/config";
+import { savePasskey } from "../cli/daemon/enrolment";
 import { challengeFor, type AssertionInput } from "../cli/daemon/passkey";
 import type { Provider } from "../cli/daemon/providers";
 
@@ -72,7 +73,7 @@ export class SoftwarePasskey {
     grant: { id: string; text: string },
     {
       origin,
-      site = "localhost",
+      site = new URL(origin).hostname,
       flags = 5,
       key = this.pair.privateKey,
       type = "webauthn.get",
@@ -173,6 +174,9 @@ export function fakeBws(folder: string): string {
     file,
     `#!/bin/sh
 echo run >> "${folder}/bws-runs"
+mkdir "${folder}/bws-busy" 2>/dev/null || echo overlap >> "${folder}/bws-overlaps"
+trap 'rmdir "${folder}/bws-busy" 2>/dev/null' EXIT
+[ -e "${folder}/bws-slow" ] && sleep 0.3
 if [ "$BWS_ACCESS_TOKEN" != "${VAULT_TOKEN}" ]; then echo "bad token $BWS_ACCESS_TOKEN" >&2; exit 1; fi
 [ -e "${folder}/bws-broken" ] && { echo "server said no to $BWS_ACCESS_TOKEN" >&2; exit 1; }
 case "$1 $2 $3" in
@@ -232,7 +236,9 @@ export async function rig({
     scheme: "Bearer ",
     paths: ["/v1/chat/completions"],
   };
+  const pageHost = newPageHost();
   const options: DaemonOptions = {
+    pageHost,
     configDir: join(folder, "config"),
     stateDir: join(folder, "state"),
     clientDir: join(folder, "client"),
@@ -250,7 +256,7 @@ export async function rig({
     options,
     pagePort: page.port,
     proxyPort: proxy.port,
-    origin: `http://localhost:${page.port}`,
+    origin: `http://${pageHost}:${page.port}`,
     passkey,
     seen,
     clock,
@@ -300,4 +306,3 @@ export async function granted(
   );
   return r.daemon.localToken((change.name as string) ?? "main");
 }
-export { openEnrolment };

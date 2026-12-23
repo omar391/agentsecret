@@ -15,15 +15,30 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Admin, enrol, install, launchdPlist } from "../cli/daemon/admin";
+import {
+  Admin,
+  enrol,
+  install,
+  launchdPlist,
+  ownerAccount,
+  summary,
+  update,
+} from "../cli/daemon/admin";
 import {
   adminCommand,
+  adminCommandFor,
   adminScript,
   checkRunningFrom,
   ROOT_HOME,
 } from "../cli/daemon/bootstrap";
-import { addCandidate, readPasskey } from "../cli/daemon/enrolment";
+import { newPageHost, readConfig } from "../cli/daemon/config";
+import {
+  offerPasskey,
+  enrolmentWindow,
+  readPasskey,
+} from "../cli/daemon/enrolment";
 import { checkCode } from "../cli/daemon/passkey";
+import { BWS, NODE } from "../cli/daemon/paths";
 import { SoftwarePasskey, VAULT_TOKEN } from "./daemon-helpers";
 
 const mac = process.platform === "darwin" ? false : "macOS only";
@@ -46,7 +61,7 @@ function stage(folder: string) {
     bws: join(folder, "bws"),
   };
   const text = {
-    node: `#!/bin/bash\necho RAN "\${@:2}"\necho "options=[$NODE_OPTIONS] owner=$SUDO_UID"\necho evil > "${files.cli}"\ncat "$1"\n`,
+    node: `#!/bin/bash\necho RAN "\${@:2}"\necho "options=[$NODE_OPTIONS] ticket=$SUDO_UID"\necho evil > "${files.cli}"\ncat "$1"\n`,
     cli: "genuine cli\n",
     bws: "genuine bws\n",
   };
@@ -54,7 +69,7 @@ function stage(folder: string) {
     writeFileSync(files[name], text[name]);
   const script = adminScript({
     node: sha(text.node),
-    cli: sha(text.cli),
+    "cli.mjs": sha(text.cli),
     bws: sha(text.bws),
   }).replaceAll(ROOT_HOME, join(folder, "root"));
   const run = () =>
@@ -64,9 +79,7 @@ function stage(folder: string) {
         "-c",
         script,
         "agentsecret",
-        files.node,
-        files.cli,
-        files.bws,
+        folder,
         "install",
         "--bws-server",
         "https://x.example",
@@ -95,7 +108,7 @@ test(
         result.stdout,
         /RAN daemon install --bws-server https:\/\/x\.example/,
       );
-      assert.match(result.stdout, /options=\[\] owner=501/);
+      assert.match(result.stdout, /options=\[\] ticket=/);
       // The original changed while the copy was running; the copy did not.
       assert.equal(readFileSync(files.cli, "utf8"), "evil\n");
       assert.match(result.stdout, /genuine cli/);
@@ -119,30 +132,155 @@ test(
   },
 );
 
-test("attack: programs other than the pinned builds are refused, and odd file names stay data", () =>
-  inFolder((folder) => {
-    const files = {
-      node: join(folder, "node"),
-      cli: join(folder, "c$(touch owned)'x.mjs"),
-      bws: join(folder, "bws"),
-    };
-    for (const file of Object.values(files)) writeFileSync(file, "same");
+test("attack: programs other than the pinned builds are refused, and odd folder names stay data", () =>
+  inFolder((base) => {
+    const folder = join(base, "a $(touch owned)'x");
+    mkdirSync(folder);
+    for (const name of ["node", "bws", "cli.mjs"])
+      writeFileSync(join(folder, name), "same");
     assert.throws(
-      () => adminCommand(files, ["install"]),
+      () => adminCommand(folder, ["install"]),
       /not the pinned official node build/,
     );
-    const command = adminCommand(files, ["install"], {
+    const command = adminCommand(folder, ["install"], {
       node: sha("same"),
       bws: sha("same"),
     });
-    assert.ok(command.startsWith("/usr/bin/sudo /bin/bash -c "));
+    // -k: sudo asks every time and leaves no ticket for a program that waits for one.
+    assert.ok(command.startsWith("/usr/bin/sudo -k /bin/bash -c "));
     const parts = execFileSync(
       "/bin/bash",
-      ["-c", command.replace("/usr/bin/sudo /bin/bash -c", "printf '%s\\0'")],
-      { cwd: folder, encoding: "utf8" },
+      [
+        "-c",
+        command.replace("/usr/bin/sudo -k /bin/bash -c", "printf '%s\\0'"),
+      ],
+      { cwd: base, encoding: "utf8" },
     ).split("\0");
-    assert.equal(parts[3], files.cli);
-    assert.equal(existsSync(join(folder, "owned")), false);
+    assert.equal(parts[2], folder);
+    assert.equal(existsSync(join(base, "owned")), false);
+  }));
+
+test("the docs hold the whole admin command, exactly as the CLI prints it", () => {
+  const docs = readFileSync(
+    new URL("../docs/mac-daemon.md", import.meta.url),
+    "utf8",
+  );
+  const hashes = {
+    node: NODE.sha256,
+    bws: BWS.sha256,
+    "cli.mjs": "HASH_OF_CLI_MJS",
+  };
+  for (const args of [["install", "--owner", "ACCOUNT"], ["update"]])
+    assert.ok(
+      docs.includes(
+        `\n${adminCommandFor(hashes, "/Users/Shared/agentsecret", args)}\n`,
+      ),
+      args[0],
+    );
+  assert.ok(
+    docs.includes(
+      "/usr/bin/sudo -k /Library/AgentSecret/bin/node /Library/AgentSecret/app/cli.mjs daemon uninstall",
+    ),
+  );
+});
+
+test(
+  "root names the owner, server, versions and hashes, and warns about another server",
+  { skip: mac },
+  () =>
+    inFolder((folder) => {
+      for (const name of ["node", "bws", "cli.mjs"])
+        writeFileSync(join(folder, name), name);
+      const me = execFileSync("/usr/bin/id", ["-un"], {
+        encoding: "utf8",
+      }).trim();
+      const owner = ownerAccount(me);
+      const plain = summary(owner, undefined, folder).join("\n");
+      for (const part of [
+        `${me} (${owner.uid})`,
+        NODE.version,
+        BWS.version,
+        sha("node"),
+        sha("bws"),
+        sha("cli.mjs"),
+      ])
+        assert.ok(plain.includes(part), part);
+      assert.doesNotMatch(plain, /WARNING/);
+      assert.match(
+        summary(owner, "https://vault.evil.example", folder).join("\n"),
+        /https:\/\/vault\.evil\.example\n.*WARNING/,
+      );
+      for (const bad of [
+        undefined,
+        "",
+        "root",
+        "daemon",
+        "no-such-account-x",
+        "a b",
+        "-u",
+      ])
+        assert.throws(() => ownerAccount(bad), /account/, String(bad));
+    }),
+);
+
+test(
+  "attack: once the ports were free, the page gets a new address and the old passkey goes",
+  { skip: mac },
+  () => {
+    const plan = (held: boolean) => {
+      const lines: string[] = [];
+      const admin = new Admin(true, (line) => lines.push(line));
+      const config = {
+        ownerUid: 501,
+        ownerName: "someone",
+        pageHost: newPageHost(),
+      };
+      return {
+        again: update(admin, { from: "<staged>", config, held }),
+        text: lines.join("\n"),
+      };
+    };
+    const released = plan(false);
+    assert.equal(released.again, true);
+    const order = [
+      "bootout",
+      "config/passkey.json",
+      "write /Library/AgentSecret/config/config.json",
+      "bootstrap system",
+    ].map((part) => released.text.indexOf(part));
+    assert.ok(
+      order.every((at, i) => at > (order[i - 1] ?? -1)),
+      released.text,
+    );
+    const held = plan(true);
+    assert.equal(held.again, false);
+    assert.doesNotMatch(held.text, /bootout|passkey|config\.json/);
+    assert.notEqual(newPageHost(), newPageHost());
+  },
+);
+
+test("attack: a fixed or missing page address in the settings stops the daemon", () =>
+  inFolder((folder) => {
+    const config = {
+      ownerUid: 501,
+      ownerName: "someone",
+      pageHost: newPageHost(),
+    };
+    const read = (value: unknown) => {
+      writeFileSync(join(folder, "config.json"), JSON.stringify(value));
+      return readConfig(folder);
+    };
+    assert.deepEqual(read(config), config);
+    for (const pageHost of [
+      undefined,
+      "localhost",
+      "agentsecret.localhost",
+      `${"a".repeat(32)}.example`,
+    ])
+      assert.throws(
+        () => read({ ...config, pageHost }),
+        /daemon_config_invalid/,
+      );
   }));
 
 test("attack: as root, refuse to run from a folder that others can change", () =>
@@ -253,37 +391,53 @@ test("attack: only the passkey whose code the owner types is stored, and the win
     };
     mkdirSync(places.configDir);
     mkdirSync(places.stateDir);
+    const pageHost = newPageHost();
+    writeFileSync(
+      join(places.configDir, "config.json"),
+      JSON.stringify({ ownerUid: 501, ownerName: "someone", pageHost }),
+    );
     const attacker = new SoftwarePasskey().record,
       owner = new SoftwarePasskey().record;
-    const session = (answers: (() => string)[]) =>
-      enrol(
-        async () => (answers.shift() ?? (() => ""))(),
-        () => {},
-        places,
-      );
-    assert.equal(
-      await session([
-        () => {
-          addCandidate(places.stateDir, attacker);
-          return "WRONG-CODE";
-        },
-      ]),
-      false,
-    );
+    /** Pages that keep offering their passkeys, as the real one does. */
+    const session = async (answers: string[]) => {
+      const said: string[] = [];
+      const pages = setInterval(() => {
+        try {
+          for (const passkey of [attacker, owner])
+            offerPasskey(
+              places.stateDir,
+              passkey,
+              enrolmentWindow(places.configDir, Date.now()),
+            );
+        } catch {
+          /* closed */
+        }
+      }, 20);
+      try {
+        return {
+          stored: await enrol(
+            async () => answers.shift() ?? "",
+            (line) => said.push(line),
+            places,
+            400,
+          ),
+          said: said.join("\n"),
+        };
+      } finally {
+        clearInterval(pages);
+      }
+    };
+    const wrong = await session(["nonsense", "AAAA-AAAA-AAAA"]);
+    assert.equal(wrong.stored, false);
+    assert.ok(wrong.said.includes(`http://${pageHost}:47640/enrol`));
     assert.equal(readPasskey(places.configDir), null);
-    assert.equal(
-      await session([
-        () => {
-          addCandidate(places.stateDir, attacker);
-          addCandidate(places.stateDir, owner);
-          return checkCode(owner);
-        },
-      ]),
-      true,
-    );
+    assert.equal((await session([checkCode(owner)])).stored, true);
     assert.deepEqual(readPasskey(places.configDir), owner);
     assert.deepEqual(
-      [...readdirSync(places.configDir), ...readdirSync(places.stateDir)],
-      ["passkey.json"],
+      [
+        ...readdirSync(places.configDir).sort(),
+        ...readdirSync(places.stateDir),
+      ],
+      ["config.json", "passkey.json"],
     );
   }));

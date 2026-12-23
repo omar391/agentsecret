@@ -1,6 +1,6 @@
 /** The approval page: shows the exact text, asks for the passkey, and reports the result. */
 import type { RequestListener } from "node:http";
-import { addCandidate, enrolmentChallenge } from "./enrolment";
+import { enrolmentWindow, offerPasskey } from "./enrolment";
 import type { GrantBook } from "./grants";
 import type { AuditLog } from "./ledger";
 import { challengeFor, verifyCreation, type Passkey } from "./passkey";
@@ -26,16 +26,19 @@ const call = async (body) => {
 };
 const enrol = async (view) => {
   const made = await navigator.credentials.create({ publicKey: {
-    challenge: decode(view.challenge), rp: { id: "localhost", name: "AgentSecret on this Mac" },
+    challenge: decode(view.challenge), rp: { id: location.hostname, name: "AgentSecret on this Mac" },
     user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "agentsecret", displayName: "AgentSecret on this Mac" },
     pubKeyCredParams: [{ type: "public-key", alg: -7 }], attestation: "none",
     authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "preferred", userVerification: "required" } } });
-  const { checkCode } = await call({ credentialId: made.id, clientDataJSON: encode(made.response.clientDataJSON), publicKey: encode(made.response.getPublicKey()) });
+  const offer = { credentialId: made.id, clientDataJSON: encode(made.response.clientDataJSON), publicKey: encode(made.response.getPublicKey()) };
+  const { checkCode } = await call(offer);
   $("say").textContent = "Type this code into the admin install window: ";
-  $("say").append(Object.assign(document.createElement("strong"), { textContent: checkCode }));
+  $("say").append(Object.assign(document.createElement("strong"), { textContent: checkCode }), document.createElement("br"), "Keep this page open until it says the passkey is stored.");
+  while (!(await call(offer)).stored) await new Promise((done) => setTimeout(done, 1000));
+  $("say").textContent = "The passkey is stored. Go back to the admin install window.";
 };
 const approve = async (view) => {
-  const signed = await navigator.credentials.get({ publicKey: { challenge: decode(view.challenge), rpId: "localhost", userVerification: "required",
+  const signed = await navigator.credentials.get({ publicKey: { challenge: decode(view.challenge), rpId: location.hostname, userVerification: "required",
     allowCredentials: [{ type: "public-key", id: decode(view.credentialId), transports: ["internal"] }] } });
   await call({ text: view.text, credentialId: signed.id, authenticatorData: encode(signed.response.authenticatorData),
     clientDataJSON: encode(signed.response.clientDataJSON), signature: encode(signed.response.signature) });
@@ -45,7 +48,7 @@ const fail = (error) => { $("say").textContent = "Not done: " + error.message; }
 call().then((view) => {
   const enrolling = location.pathname === "/enrol";
   $("title").textContent = enrolling ? "Create the approval passkey" : "Approve this grant?";
-  $("help").textContent = enrolling ? "Do this only while you are running the AgentSecret admin install yourself." : "Read every line. Approve only if you asked for this.";
+  $("help").textContent = enrolling ? "Do this only while you run the AgentSecret admin install yourself, and only if the address above is the one that window printed." : "Read every line. Approve only if you asked for this.";
   if (view.text) { $("text").textContent = view.text; $("text").hidden = false; }
   const button = $("go");
   button.textContent = enrolling ? "Create passkey with Touch ID" : "Approve with Touch ID";
@@ -60,6 +63,7 @@ const HEADERS = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "cache-control": "no-store",
+  connection: "close",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "cross-origin-opener-policy": "same-origin",
@@ -98,7 +102,9 @@ export function createPage(options: {
           return send(200, "text/html", PAGE);
         if (url === "/page.js") return send(200, "text/javascript", SCRIPT);
         if (url === "/api/enrol")
-          return json(200, { challenge: enrolmentChallenge(configDir, now()) });
+          return json(200, {
+            challenge: enrolmentWindow(configDir, now()).challenge,
+          });
         if (grantId) {
           const { id, text } = grants.proposal(grantId);
           return json(200, {
@@ -111,28 +117,27 @@ export function createPage(options: {
       }
       if (method !== "POST" || request.headers.origin !== origin)
         return json(403, { error: "origin_refused" });
+      // Look before reading the body, so that strangers cannot keep a connection busy.
+      const window =
+        url === "/api/enrol" ? enrolmentWindow(configDir, now()) : undefined;
+      if (grantId) grantName = grants.proposal(grantId).name;
+      else if (!window) return json(404, { error: "not_found" });
       let body = "";
       for await (const chunk of request) {
         body += chunk;
         if (body.length > MAX_BODY_BYTES) throw new Error("body_too_large");
       }
       const input = JSON.parse(body) as Record<string, string>;
-      if (url === "/api/enrol") {
-        const candidate = verifyCreation(input, {
-          origin,
-          challenge: enrolmentChallenge(configDir, now()),
-        });
-        const checkCode = addCandidate(stateDir, candidate);
-        audit.write({ event: "passkey_offered" });
-        return json(200, { checkCode });
+      if (window) {
+        const { challenge } = window;
+        const passkey = verifyCreation(input, { origin, challenge });
+        const offer = offerPasskey(stateDir, passkey, window);
+        if (offer.stored) audit.write({ event: "passkey_offered" });
+        return json(200, offer);
       }
-      if (grantId) {
-        grantName = grants.proposal(grantId).name;
-        grants.approve(grantId, input);
-        audit.write({ event: "grant_approved", grant: grantName });
-        return json(200, { approved: true });
-      }
-      return json(404, { error: "not_found" });
+      grants.approve(grantId!, input);
+      audit.write({ event: "grant_approved", grant: grantName });
+      return json(200, { approved: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       const code = /^[a-z_]{1,40}$/.test(message) ? message : "request_invalid";

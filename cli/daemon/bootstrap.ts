@@ -7,8 +7,9 @@
  * swapping it after the copy changes nothing.
  *
  * What remains: the command itself is text. A program that controls the owner's terminal could show
- * a different command or a different hash, or a false password prompt. The owner must compare the
- * cli.mjs hash with the published release, on a page the Mac's agents do not control.
+ * a different command, or a false password prompt. So docs/mac-daemon.md holds the whole command and
+ * the owner starts from that copy, not from what this Mac prints. Running it from a separate admin
+ * account, whose terminal the owner's programs cannot touch, closes most of the rest.
  */
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -21,46 +22,62 @@ const sha256 = (file: string) =>
 const quote = (part: string) =>
   /^[\w@%+=:,./-]+$/.test(part) ? part : `'${part.replaceAll("'", `'\\''`)}'`;
 
-/** The script that `sudo /bin/bash -c` runs. $1 node, $2 cli.mjs, $3 bws, then the daemon command. */
-export function adminScript(hashes: {
-  node: string;
-  cli: string;
-  bws: string;
-}): string {
+/** What every install folder holds, by these names. */
+export const FILES = ["node", "bws", "cli.mjs"] as const;
+export type Hashes = Record<(typeof FILES)[number], string>;
+
+/** The script that `sudo /bin/bash -c` runs. $1 is the folder, then come the daemon's arguments. */
+export function adminScript(hashes: Hashes): string {
+  const list = FILES.map((name) => `"${hashes[name]}  ${name}"`).join(" ");
   return [
     "set -eu; umask 077; export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
     `d=$(mktemp -d ${ROOT_HOME}/agentsecret.XXXXXX); trap "rm -rf $d" EXIT`,
-    `cp "$1" $d/node; cp "$2" $d/cli.mjs; cp "$3" $d/bws; shift 3; cd $d`,
-    `printf "%s\\n" "${hashes.node}  node" "${hashes.cli}  cli.mjs" "${hashes.bws}  bws" | shasum -a 256 -c -`,
-    `chmod 700 node bws; env -i PATH="$PATH" TERM="\${TERM:-dumb}" SUDO_UID="$SUDO_UID" $d/node $d/cli.mjs daemon "$@"`,
+    `for f in ${FILES.join(" ")}; do cp "$1/$f" $d/$f; done; shift; cd $d`,
+    `printf "%s\\n" ${list} | shasum -a 256 -c -`,
+    `chmod 700 node bws; env -i PATH="$PATH" TERM="\${TERM:-dumb}" $d/node $d/cli.mjs daemon "$@"`,
   ].join("\n");
 }
 
+/** `-k` makes sudo ask for the password and leave no ticket for later commands to use. */
+export const SUDO = "/usr/bin/sudo -k";
+
+/** The whole command. For one release only the folder and the arguments differ between Macs. */
+export const adminCommandFor = (
+  hashes: Hashes,
+  folder: string,
+  args: string[],
+): string =>
+  [
+    SUDO,
+    ...[
+      "/bin/bash",
+      "-c",
+      adminScript(hashes),
+      "agentsecret",
+      folder,
+      ...args,
+    ].map(quote),
+  ].join(" ");
+
+export const hashesIn = (folder: string): Hashes => ({
+  node: sha256(join(folder, "node")),
+  bws: sha256(join(folder, "bws")),
+  "cli.mjs": sha256(join(folder, "cli.mjs")),
+});
+
 /** Check the user's own files first, so a wrong file is found before any password is typed. */
 export function adminCommand(
-  files: { node: string; cli: string; bws: string },
+  folder: string,
   args: string[],
   pinned = { node: NODE.sha256, bws: BWS.sha256 },
 ): string {
+  const hashes = hashesIn(folder);
   for (const name of ["node", "bws"] as const)
-    if (sha256(files[name]) !== pinned[name])
+    if (hashes[name] !== pinned[name])
       throw new Error(
-        `${files[name]} is not the pinned official ${name} build.`,
+        `${join(folder, name)} is not the pinned official ${name} build.`,
       );
-  const script = adminScript({ ...pinned, cli: sha256(files.cli) });
-  return [
-    "/usr/bin/sudo",
-    "/bin/bash",
-    "-c",
-    script,
-    "agentsecret",
-    files.node,
-    files.cli,
-    files.bws,
-    ...args,
-  ]
-    .map(quote)
-    .join(" ");
+  return adminCommandFor(hashes, folder, args);
 }
 
 /** As root, refuse to go on unless we ourselves run from a folder that only root can change. */
@@ -76,10 +93,7 @@ export function checkRunningFrom(
     throw new Error(
       "Refusing to run as root from here. Run `agentsecret daemon install` without sudo; it prints the command to use.",
     );
-  for (const path of [
-    folder,
-    ...["node", "cli.mjs", "bws"].map((name) => join(folder, name)),
-  ]) {
+  for (const path of [folder, ...FILES.map((name) => join(folder, name))]) {
     const info = lstatSync(path);
     if (info.isSymbolicLink() || info.uid !== trusted.uid || info.mode & 0o022)
       throw new Error("The staged files can be changed by others.");

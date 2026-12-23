@@ -3,10 +3,12 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  closeEnrolment,
+  expectPasskey,
   openEnrolment,
-  pickCandidate,
   readPasskey,
   savePasskey,
+  takePasskey,
 } from "../cli/daemon/enrolment";
 import { checkCode } from "../cli/daemon/passkey";
 import {
@@ -33,7 +35,7 @@ const approveOverHttp = (
   headers: Record<string, string> = {},
 ) =>
   send(r.pagePort, `/api/grant/${id}`, {
-    headers: { host: `localhost:${r.pagePort}`, origin: r.origin, ...headers },
+    headers: { host: new URL(r.origin).host, origin: r.origin, ...headers },
     body: JSON.stringify(body),
   });
 
@@ -100,7 +102,12 @@ test("attack: a grant without a genuine signature over its exact text is refused
       [
         "other localhost port",
         "origin_refused",
-        (g) => passkey.sign(g, { origin: "http://localhost:3000" }),
+        (g) => passkey.sign(g, { origin: origin.replace(/\d+$/, "3000") }),
+      ],
+      [
+        "the shared name localhost",
+        "site_refused",
+        (g) => passkey.sign(g, { origin, site: "localhost" }),
       ],
       [
         "other site",
@@ -125,6 +132,7 @@ test("attack: a grant without a genuine signature over its exact text is refused
       ["empty", "client_data_invalid", () => ({})],
     ];
     for (const [name, wanted, forge] of cases) {
+      r.clock.value += 61_000; // stay under the limit for new requests
       const grant = await propose(r);
       const reply = await approveOverHttp(r, grant.id, forge(grant));
       assert.equal(reply.status, 400, name);
@@ -186,7 +194,7 @@ test("attack: another web page or host name cannot reach the approval endpoints"
       );
     const page = await send(r.pagePort, `/grant/${grant.id}`, {
       method: "GET",
-      headers: { host: `localhost:${r.pagePort}` },
+      headers: { host: new URL(r.origin).host },
     });
     assert.match(
       String(page.headers["content-security-policy"]),
@@ -224,6 +232,63 @@ test("attack: names from the vault or the caller cannot add or hide lines in the
         /^Error: [a-z_]+$/,
         JSON.stringify(change),
       );
+  } finally {
+    await r.close();
+  }
+});
+
+test("attack: a flood of requests runs bws one at a time, a few times a minute, failures included", async () => {
+  const r = await rig();
+  const lines = (name: string) => {
+    const file = join(r.folder, name);
+    return existsSync(file)
+      ? readFileSync(file, "utf8").trim().split("\n").length
+      : 0;
+  };
+  const unknown = (i: number) => ({
+    name: `n${i}`,
+    fields: {
+      provider: "openai",
+      secretId: `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`,
+    },
+  });
+  try {
+    const flood = await Promise.allSettled(
+      Array.from({ length: 40 }, (_, i) => propose(r, unknown(i))),
+    );
+    assert.ok(flood.every((result) => result.status === "rejected"));
+    for (let i = 0; i < 30; i++) await assert.rejects(propose(r, unknown(i)));
+    assert.equal(lines("bws-overlaps"), 0);
+    assert.ok(lines("bws-runs") <= 10, `${lines("bws-runs")} runs`);
+    await assert.rejects(propose(r), /too_many_requests/);
+    r.clock.value += 61_000;
+    await propose(r);
+  } finally {
+    await r.close();
+  }
+});
+
+test("attack: the well-known address is refused, so nothing planted there is ever the real page", async () => {
+  const r = await rig();
+  try {
+    const { id } = await propose(r);
+    for (const path of [
+      "/enrol",
+      "/page.js",
+      `/grant/${id}`,
+      `/api/grant/${id}`,
+    ])
+      for (const host of [
+        "localhost",
+        "127.0.0.1",
+        `${"0".repeat(32)}.localhost`,
+      ]) {
+        const reply = await send(r.pagePort, path, {
+          method: "GET",
+          headers: { host: `${host}:${r.pagePort}` },
+        });
+        assert.equal(reply.status, 403, host + path);
+      }
   } finally {
     await r.close();
   }
@@ -278,7 +343,7 @@ test("revoked and expired grants stop, and a live name cannot be taken over", as
 });
 
 const enrol = async (r: Rig, passkey: SoftwarePasskey, challenge?: string) => {
-  const headers = { host: `localhost:${r.pagePort}`, origin: r.origin };
+  const headers = { host: new URL(r.origin).host, origin: r.origin };
   const view = JSON.parse(
     (await send(r.pagePort, "/api/enrol", { method: "GET", headers })).body,
   );
@@ -292,6 +357,7 @@ const enrol = async (r: Rig, passkey: SoftwarePasskey, challenge?: string) => {
     status: number;
     error?: string;
     checkCode?: string;
+    stored?: boolean;
   };
 };
 
@@ -321,41 +387,39 @@ test("attack: no program can enrol a passkey unless root opened enrolment", asyn
 
 test("attack: a program that enrols first, or floods enrolment, does not become the approver", async () => {
   const r = await rig({ enrolled: false });
+  const { configDir, stateDir } = r.options;
   try {
-    openEnrolment(r.options.configDir, r.clock.value);
+    openEnrolment(configDir, r.clock.value);
     const attacker = new SoftwarePasskey(),
       owner = new SoftwarePasskey();
-    assert.equal((await enrol(r, attacker)).status, 200);
+    assert.equal((await enrol(r, attacker)).stored, false);
     const mine = await enrol(r, owner);
-    assert.equal(mine.status, 200);
-    // Nothing is active until root matches the code that the owner's own page shows.
-    assert.equal(readPasskey(r.options.configDir), null);
     assert.equal(mine.checkCode, checkCode(owner.record));
-    assert.notEqual(checkCode(attacker.record), mine.checkCode);
-    assert.deepEqual(
-      pickCandidate(
-        r.options.stateDir,
-        mine.checkCode!.toLowerCase().replaceAll("-", " "),
-      ),
-      owner.record,
-    );
-    assert.throws(
-      () => pickCandidate(r.options.stateDir, "AAAA-AAAA-AAAA"),
-      /check_code_unknown/,
-    );
-    assert.throws(
-      () => pickCandidate(r.options.stateDir, ""),
-      /check_code_unknown/,
-    );
+    assert.equal(mine.stored, false);
+    for (const bad of ["", "ABCD", "AAAA-AAAA-AAAA-A"])
+      assert.throws(
+        () => expectPasskey(configDir, bad, r.clock.value),
+        /check_code_invalid/,
+      );
+    // The owner types the code from their own page; a flood before and after changes nothing.
+    const typed = mine.checkCode!.toLowerCase().replaceAll("-", " ");
+    for (let i = 0; i < 50; i++) await enrol(r, new SoftwarePasskey());
+    expectPasskey(configDir, typed, r.clock.value);
+    for (let i = 0; i < 50; i++)
+      assert.equal((await enrol(r, new SoftwarePasskey())).stored, false);
+    assert.equal(takePasskey(stateDir, typed), null);
+    assert.equal((await enrol(r, owner)).stored, true);
+    assert.equal((await enrol(r, attacker)).stored, false);
+    assert.deepEqual(takePasskey(stateDir, typed), owner.record);
+    assert.equal(takePasskey(stateDir, checkCode(attacker.record)), null);
+    // Even now nothing is in force: only root's own step stores a passkey.
+    assert.equal(readPasskey(configDir), null);
     assert.equal(
       (await enrol(r, owner, "bm90LXRoZS1jaGFsbGVuZ2U")).error,
       "signed_text_differs",
     );
-    let refused = 0;
-    for (let i = 0; i < 30; i++)
-      if ((await enrol(r, new SoftwarePasskey())).error === "enrolment_full")
-        refused++;
-    assert.ok(refused >= 10);
+    closeEnrolment(configDir, stateDir);
+    assert.equal(takePasskey(stateDir, typed), null);
   } finally {
     await r.close();
   }

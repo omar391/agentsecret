@@ -1,5 +1,4 @@
 /** `agentsecret daemon ...`: the owner's side of the Mac daemon. */
-import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
@@ -7,19 +6,23 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   Admin,
+  checkFree,
   enrol,
   install,
-  installedOwner,
+  ownerAccount,
+  portsStayHeld,
+  summary,
   uninstall,
   update,
 } from "./admin";
-import { adminCommand, checkRunningFrom } from "./bootstrap";
+import { adminCommand, checkRunningFrom, SUDO } from "./bootstrap";
+import { readConfig } from "./config";
 import { CONTROL_SOCKET, PROXY_PORT, ROOT } from "./paths";
 import { serve } from "./serve";
 
-export const DAEMON_HELP = `agentsecret daemon install --node <file> --bws <file> [--bws-server <https origin>] [--dry-run]   # macOS: check the pinned programs, then print the one admin command to run
-agentsecret daemon update --node <file> --bws <file> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
-agentsecret daemon uninstall [--dry-run] | status
+export const DAEMON_HELP = `agentsecret daemon install --files <folder> --owner <account> [--bws-server <https origin>] [--dry-run]   # macOS: check node, bws and cli.mjs in that folder, then print the one admin command; it may run from another admin account
+agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
+agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
 agentsecret daemon grant --name <name> --provider <anthropic|openai|openrouter> --secret <Bitwarden secret ID> --per-day <calls> --days <days>   # opens a request that you approve with Touch ID
 agentsecret daemon grants | revoke --name <name> | audit   # value-free`;
 
@@ -88,21 +91,9 @@ function ask(question: string): Promise<string> {
   });
 }
 
-function ownerFromSudo() {
-  const uid = Number(process.env.SUDO_UID);
-  if (!Number.isInteger(uid) || uid < 501)
-    throw new Error("Start this with sudo from your own account.");
-  return {
-    uid,
-    name: execFileSync("/usr/bin/id", ["-un", String(uid)], {
-      encoding: "utf8",
-    }).trim(),
-  };
-}
-
 type Options = {
-  node?: string;
-  bws?: string;
+  files?: string;
+  owner?: string;
   "bws-server"?: string;
   "dry-run"?: boolean;
   "new-token"?: boolean;
@@ -137,80 +128,63 @@ async function change(
   if (process.platform !== "darwin" || process.arch !== "arm64")
     throw new Error("The daemon supports Macs with Apple silicon only.");
   const bwsServer = checkedServer(options["bws-server"]);
-  const cli = fileURLToPath(import.meta.url);
-  const dry = Boolean(options["dry-run"]);
+  const owner = action === "install" ? ownerAccount(options.owner) : undefined;
   if (process.getuid!() !== 0) {
-    if (!cli.endsWith(".mjs"))
-      throw new Error(
-        "Build the CLI first: the daemon runs from the released single file.",
-      );
-    if (!options.node || !options.bws)
-      throw new Error(
-        "Pass --node and --bws with the official programs named in docs/mac-daemon.md.",
-      );
-    const files = {
-      node: realpathSync(options.node),
-      cli: realpathSync(cli),
-      bws: realpathSync(options.bws),
-    };
-    const flags = [
+    if (options["dry-run"]) {
+      const admin = new Admin(true);
+      const from = "<root-only folder>";
+      if (owner) install(admin, { from, owner, bwsServer, token: "" });
+      else
+        for (const held of [true, false]) {
+          console.log(held ? "If the ports stay open:" : "\nIf not:");
+          const config = { ownerUid: 0, ownerName: "", pageHost: "" };
+          update(admin, { from, config, held });
+        }
+      console.log("Dry run: nothing changed.\n");
+    }
+    printAdminCommand(options.files, [
       action,
+      ...(owner ? ["--owner", owner.name] : []),
       ...(bwsServer ? ["--bws-server", bwsServer] : []),
       ...(options["new-token"] ? ["--new-token"] : []),
       ...(options["new-passkey"] ? ["--new-passkey"] : []),
-    ];
-    const command = adminCommand(files, flags);
-    if (dry) {
-      const admin = new Admin(true);
-      const from = "<root-only folder>";
-      if (action === "install")
-        install(admin, {
-          from,
-          token: "",
-          bwsServer,
-          owner: {
-            uid: process.getuid!(),
-            name: execFileSync("/usr/bin/id", ["-un"], {
-              encoding: "utf8",
-            }).trim(),
-          },
-        });
-      else
-        update(admin, {
-          from,
-          token: options["new-token"] ? "(hidden)" : undefined,
-        });
-      console.log("Dry run: nothing changed.\n");
-    }
-    console.log(
-      `Compare the cli.mjs hash below with the published release. Then run this in your own terminal:\n\n${command}\n\nWhen it is done, run: sudo -k`,
-    );
+    ]);
     return;
   }
 
-  const from = checkRunningFrom({ node: process.execPath, cli });
+  const from = checkRunningFrom(running());
   process.umask(0o027);
   const admin = new Admin(false);
-  if (action === "install") {
-    const owner = ownerFromSudo();
-    install(admin, {
-      from,
-      owner,
-      bwsServer,
-      token: await readToken(readHidden),
-    });
+  let needsPasskey = true;
+  if (owner) {
+    checkFree();
+    summary(owner, bwsServer, from).forEach((line) => console.log(line));
+    const token = await readToken(readHidden);
+    try {
+      install(admin, { from, owner, bwsServer, token });
+    } catch (error) {
+      console.error(
+        "The install stopped part-way. To remove it, run `daemon uninstall --files <folder>` without sudo and use the command it prints.",
+      );
+      throw error;
+    }
   } else {
-    if (ownerFromSudo().uid !== installedOwner())
-      throw new Error("Another account installed the daemon.");
-    update(admin, {
-      from,
-      token: options["new-token"] ? await readToken(readHidden) : undefined,
-    });
+    const config = readConfig(`${ROOT}/config`);
+    const account = { uid: config.ownerUid, name: config.ownerName };
+    summary(account, config.bwsServer, from).forEach((line) =>
+      console.log(line),
+    );
+    const token = options["new-token"]
+      ? await readToken(readHidden)
+      : undefined;
+    const held = portsStayHeld();
+    needsPasskey =
+      update(admin, { from, token, config, held }) ||
+      Boolean(options["new-passkey"]);
   }
   await waitForDaemon();
-  if (action === "install" || options["new-passkey"]) {
-    if (options["new-passkey"])
-      console.log("A new passkey ends every existing grant.");
+  if (needsPasskey) {
+    if (!owner) console.log("The new passkey ends every existing grant.");
     if (!(await enrol(ask, console.log))) {
       console.log(
         "No passkey was stored. Run daemon update --new-passkey to try again.",
@@ -221,28 +195,40 @@ async function change(
   console.log("Done.");
 }
 
+const running = () => ({
+  node: process.execPath,
+  cli: fileURLToPath(import.meta.url),
+});
+
+function printAdminCommand(files: string | undefined, args: string[]): void {
+  if (!files)
+    throw new Error(
+      "Pass --files <folder> with node, bws and cli.mjs, as docs/mac-daemon.md describes.",
+    );
+  console.log(
+    `Compare every character with the command in docs/mac-daemon.md of the published release, or start from that copy:\n\n${adminCommand(realpathSync(files), args)}`,
+  );
+}
+
 function remove(options: Options): void {
-  const dry = Boolean(options["dry-run"]);
-  if (dry) {
+  const node = `${ROOT}/bin/node`;
+  const cli = `${ROOT}/app/cli.mjs`;
+  if (options["dry-run"]) {
     uninstall(new Admin(true));
     console.log("Dry run: nothing changed.");
-    return;
+  } else if (process.getuid!() !== 0) {
+    // After a half-finished install its own programs may be missing; checked copies do the work then.
+    if (options.files || !existsSync(node) || !existsSync(cli))
+      printAdminCommand(options.files, ["uninstall"]);
+    else
+      console.log(
+        `Run this in your own terminal:\n\n${SUDO} ${node} ${cli} daemon uninstall`,
+      );
+  } else {
+    const self = running();
+    if (self.node !== node || self.cli !== cli) checkRunningFrom(self);
+    uninstall(new Admin(false));
   }
-  const installed = `${ROOT}/app/cli.mjs`;
-  if (process.getuid!() !== 0) {
-    console.log(
-      `Run this in your own terminal:\n\n/usr/bin/sudo ${ROOT}/bin/node ${installed} daemon uninstall`,
-    );
-    return;
-  }
-  if (
-    realpathSync(fileURLToPath(import.meta.url)) !== installed ||
-    process.execPath !== `${ROOT}/bin/node`
-  )
-    throw new Error(
-      "Refusing to run as root from here. Run `agentsecret daemon uninstall` without sudo; it prints the command to use.",
-    );
-  uninstall(new Admin(false));
 }
 
 async function grant(
@@ -288,15 +274,19 @@ export async function runDaemonCommand(
     case "install":
       return change(
         "install",
-        parse({ node: word, bws: word, "bws-server": word, "dry-run": flag }),
+        parse({
+          files: word,
+          owner: word,
+          "bws-server": word,
+          "dry-run": flag,
+        }),
         readHidden,
       );
     case "update":
       return change(
         "update",
         parse({
-          node: word,
-          bws: word,
+          files: word,
           "dry-run": flag,
           "new-token": flag,
           "new-passkey": flag,
@@ -304,7 +294,7 @@ export async function runDaemonCommand(
         readHidden,
       );
     case "uninstall":
-      return remove(parse({ "dry-run": flag }));
+      return remove(parse({ files: word, "dry-run": flag }));
     case "status":
       parse({});
       if (!existsSync(ROOT)) return show({ installed: false });

@@ -9,10 +9,10 @@ import {
   createServer as createHttpServer,
   type RequestListener,
 } from "node:http";
-import { createServer, type Socket } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { createDaemon, type DaemonOptions } from "./daemon";
-import { readJson } from "./enrolment";
+import { readConfig } from "./config";
 import { PAGE_PORT, PROXY_PORT, ROOT } from "./paths";
 
 const SYSTEM_LIBRARY = "/usr/lib/libSystem.B.dylib";
@@ -62,22 +62,60 @@ export function peerUid(socket: Socket): number {
   return uid.readUInt32LE();
 }
 
+const MAX_SILENT = 64;
+
+/**
+ * Keep silent connections from using up the places of real ones: when there are too many, the
+ * oldest goes. Returns the function that says a connection has asked for something.
+ */
+function limitSilent(server: Server): (socket: Socket) => void {
+  const silent = new Set<Socket>();
+  server.on("connection", (socket: Socket) => {
+    silent.add(socket);
+    socket.once("close", () => silent.delete(socket));
+    if (silent.size > MAX_SILENT) {
+      const [oldest] = silent;
+      silent.delete(oldest!);
+      oldest!.destroy();
+    }
+  });
+  return (socket) => silent.delete(socket);
+}
+
 export function serveOn(
   fds: Record<(typeof SOCKET_NAMES)[number], number>,
   options: DaemonOptions,
 ): void {
   const daemon = createDaemon({ peerUid, ...options });
-  const http = (handler: RequestListener, fd: number) => {
-    const server = createHttpServer(handler);
+  const http = (
+    handler: RequestListener,
+    fd: number,
+    requestTimeout: number,
+  ) => {
+    const server = createHttpServer({
+      headersTimeout: 5000,
+      requestTimeout,
+      connectionsCheckingInterval: 1000,
+    });
     server.maxConnections = 256;
+    const heard = limitSilent(server);
+    server.on("request", (request, response) => {
+      heard(request.socket);
+      handler(request, response);
+    });
     server.listen({ fd });
   };
-  http(daemon.page, fds.PageV4);
-  http(daemon.page, fds.PageV6);
-  http(daemon.proxy, fds.ProxyV4);
-  http(daemon.proxy, fds.ProxyV6);
-  const control = createServer(daemon.control);
-  control.maxConnections = 32;
+  http(daemon.page, fds.PageV4, 10_000);
+  http(daemon.page, fds.PageV6, 10_000);
+  http(daemon.proxy, fds.ProxyV4, 300_000);
+  http(daemon.proxy, fds.ProxyV6, 300_000);
+  const control = createServer();
+  control.maxConnections = 128;
+  const heard = limitSilent(control);
+  control.on("connection", (socket) => {
+    socket.once("data", () => heard(socket));
+    daemon.control(socket);
+  });
   control.listen({ fd: fds.Control });
 }
 
@@ -99,12 +137,7 @@ export function serve(): void {
     );
     process.exit(1);
   });
-  const config = readJson(join(ROOT, "config/config.json")) as {
-    ownerUid?: unknown;
-    bwsServer?: unknown;
-  } | null;
-  if (!Number.isInteger(config?.ownerUid))
-    throw new Error("daemon_config_invalid");
+  const config = readConfig(join(ROOT, "config"));
   const fds = Object.fromEntries(
     SOCKET_NAMES.map((name) => [name, launchdSocket(name)]),
   ) as Record<(typeof SOCKET_NAMES)[number], number>;
@@ -113,9 +146,9 @@ export function serve(): void {
     stateDir: join(ROOT, "state"),
     clientDir: join(ROOT, "client"),
     bws: join(ROOT, "bin/bws"),
-    bwsServer:
-      typeof config!.bwsServer === "string" ? config!.bwsServer : undefined,
-    ownerUid: config!.ownerUid as number,
+    bwsServer: config.bwsServer,
+    ownerUid: config.ownerUid,
+    pageHost: config.pageHost,
     pagePort: PAGE_PORT,
     proxyPort: PROXY_PORT,
   });

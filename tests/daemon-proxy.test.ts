@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   granted,
   KEY,
+  REQUEST,
+  SECRET_ID,
   listen,
   rig,
   send,
@@ -274,6 +282,74 @@ test("an unreachable or redirecting provider fails without following or leaking"
     );
   } finally {
     other.server.close();
+    await r.close();
+  }
+});
+
+test("attack: odd provider statuses neither hang the caller nor stop the daemon", async () => {
+  let status = "";
+  const r = await rig({
+    provider: (_, response) =>
+      void response.socket!.end(
+        `HTTP/1.1 ${status} X\r\n${status === "101" ? "Upgrade: x\r\nConnection: upgrade\r\n" : "Content-Length: 2\r\n"}\r\nhi`,
+      ),
+  });
+  const crashes: unknown[] = [];
+  const crash = (error: unknown) => crashes.push(error);
+  process.on("uncaughtException", crash);
+  try {
+    const headers = auth(await granted(r));
+    for (status of ["101", "099", "999"]) {
+      const reply = await Promise.race([
+        send(r.proxyPort, PATH, { headers }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
+      assert.equal(reply?.status, 502, status);
+    }
+    assert.deepEqual(crashes, []);
+  } finally {
+    process.off("uncaughtException", crash);
+    await r.close();
+  }
+});
+
+test("a cached key outlives a new request and a vault outage, but not a revoke", async () => {
+  const r = await rig();
+  const runs = () =>
+    readFileSync(join(r.folder, "bws-runs"), "utf8").trim().split("\n").length;
+  const status = async (token: string) =>
+    (await send(r.proxyPort, PATH, { headers: auth(token) })).status;
+  try {
+    const token = await granted(r);
+    assert.equal(await status(token), 200);
+    const before = runs();
+    await r.daemon.command({
+      command: "grant.propose",
+      ...REQUEST,
+      name: "other",
+    });
+    assert.equal(await status(token), 200);
+    assert.equal(
+      runs(),
+      before + 1,
+      "the request read the vault, the call did not",
+    );
+    writeFileSync(join(r.folder, "bws-broken"), "");
+    r.clock.value += 11 * 60_000;
+    for (let i = 0; i < 3; i++) assert.equal(await status(token), 200);
+    assert.equal(runs(), before + 2, "one failed read, then a pause");
+    rmSync(join(r.folder, "bws-broken"));
+    // A read that is still running when a grant is revoked must not put the key back.
+    writeFileSync(join(r.folder, "bws-slow"), "");
+    r.clock.value += 60_000;
+    r.daemon.vault.forget();
+    const reading = r.daemon.vault.value(SECRET_ID);
+    await r.daemon.command({ command: "grant.revoke", name: "main" });
+    await reading;
+    const after = runs();
+    await r.daemon.vault.value(SECRET_ID);
+    assert.equal(runs(), after + 1);
+  } finally {
     await r.close();
   }
 });

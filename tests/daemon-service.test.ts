@@ -14,12 +14,13 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { accessRules } from "../cli/daemon/admin";
 import { callDaemon } from "../cli/daemon/commands";
+import { newPageHost } from "../cli/daemon/config";
 import type { DaemonOptions } from "../cli/daemon/daemon";
 import { savePasskey } from "../cli/daemon/enrolment";
 import { launchdSocket, SOCKET_NAMES } from "../cli/daemon/serve";
@@ -119,7 +120,9 @@ async function service(change: Partial<DaemonOptions> = {}) {
     holdSocket({ path: control }),
   ];
   const library = fakeLibrary(folder);
+  const pageHost = newPageHost();
   const options: DaemonOptions = {
+    pageHost,
     configDir: join(folder, "config"),
     stateDir: join(folder, "state"),
     clientDir: join(folder, "client"),
@@ -160,6 +163,7 @@ async function service(change: Partial<DaemonOptions> = {}) {
   await callDaemon("status", {}, control).catch(() => {});
   return {
     folder,
+    pageHost,
     pagePort,
     proxyPort,
     control,
@@ -197,7 +201,7 @@ test(
       // Asked while down; launchd's socket keeps the request until the real daemon is back.
       const waiting = send(s.pagePort, "/enrol", {
         method: "GET",
-        headers: { host: `localhost:${s.pagePort}` },
+        headers: { host: `${s.pageHost}:${s.pagePort}` },
       });
       await pause(300);
       s.start();
@@ -310,6 +314,50 @@ test(
       }
     } finally {
       rmSync(folder, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "attack: silent connections do not block approvals or AI calls",
+  { skip },
+  async () => {
+    const s = await service();
+    const silent: Socket[] = [];
+    try {
+      await callDaemon("status", {}, s.control);
+      const open = (
+        target: { port: number; host: string } | { path: string },
+        count: number,
+      ) => {
+        for (let i = 0; i < count; i++)
+          silent.push(
+            connect(target as { path: string })
+              .on("error", () => {})
+              .resume(),
+          );
+      };
+      open({ port: s.pagePort, host: "127.0.0.1" }, 300);
+      open({ port: s.proxyPort, host: "127.0.0.1" }, 300);
+      open({ path: s.control }, 60);
+      await pause(700);
+      assert.equal(
+        (await send(s.pagePort, "/enrol", { method: "GET" })).status,
+        403,
+      );
+      assert.equal(
+        (await send(s.proxyPort, "/v1/chat/completions")).status,
+        401,
+      );
+      await callDaemon("status", {}, s.control);
+      await pause(7000);
+      assert.ok(
+        silent.every((socket) => socket.destroyed),
+        "silent connections are closed",
+      );
+    } finally {
+      for (const socket of silent) socket.destroy();
+      await s.close();
     }
   },
 );
