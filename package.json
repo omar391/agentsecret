@@ -14,7 +14,7 @@
     "test:e2e": "npm run build:cli && tsx --test --test-concurrency=1 tests/e2e/device-login.e2e.test.ts",
     "test:node-conformance": "tsx --test --test-concurrency=1 tests/node-server-conformance.test.ts",
     "test:license-boundary": "npm run build:cli && npm run build:web && node --test --test-concurrency=1 tests/license-boundary.test.mjs",
-    "test:local-security": "tsx --test --test-concurrency=1 tests/git-pack.test.ts tests/git-http.test.ts tests/cli-confirm.test.ts tests/secret-io.test.ts tests/provider-credentials.test.ts tests/onepassword-service-account.test.ts tests/bitwarden-password-manager.test.ts tests/lastpass.test.ts tests/browser-executor.test.ts tests/docker-runtime.test.ts && npm run test:license-boundary",
+    "test:local-security": "tsx --test --test-concurrency=1 tests/git-pack.test.ts tests/git-http.test.ts tests/cli-confirm.test.ts tests/secret-io.test.ts tests/provider-credentials.test.ts tests/onepassword-service-account.test.ts tests/bitwarden-password-manager.test.ts tests/lastpass.test.ts tests/browser-executor.test.ts tests/docker-runtime.test.ts tests/daemon-grants.test.ts tests/daemon-proxy.test.ts tests/daemon-install.test.ts tests/daemon-service.test.ts && npm run test:license-boundary",
     "accept:macos-keychain": "tsx scripts/accept-macos-keychain.ts",
     "accept:macos-packaged-cli": "node scripts/accept-macos-packaged-cli.mjs",
     "accept:codex-host": "node scripts/accept-codex-host.mjs",
@@ -28,6 +28,7 @@
     "prepack": "npm run build:cli && npm run build:source-access",
     "serve": "npm run build:server && node dist/server/index.mjs",
     "accept:browser-cdp": "AGENTSECRET_BROWSER_ACCEPTANCE=1 tsx --test tests/browser-cdp-acceptance.test.ts",
+    "accept:daemon-page": "AGENTSECRET_BROWSER_ACCEPTANCE=1 tsx --test tests/daemon-page-acceptance.test.ts",
     "accept:executor-keychain": "tsx scripts/accept-executor-keychain.ts",
     "setup:supervisor": "node -e \"const { spawnSync } = require('node:child_process'); const { isAbsolute } = require('node:path'); const configDir = process.env.AGENTSECRET_CONFIG_DIR; if (!configDir || !isAbsolute(configDir)) { console.error('Set AGENTSECRET_CONFIG_DIR to an absolute directory shared with AgentSecret before running npm run setup:supervisor.'); process.exit(1); } if (process.platform !== 'darwin' || process.arch !== 'arm64') { console.error('The packaged supervisor install path is qualified for macOS Apple silicon.'); process.exit(1); } const result = spawnSync('cargo', ['install', '--locked', '--path', 'native/agentsecret-supervisor', '--root', configDir, '--force'], { stdio: 'inherit' }); if (result.error) { console.error('Unable to run cargo; install Rust before setting up the AgentSecret supervisor.'); process.exit(1); } process.exit(result.status ?? 1);\""
   },

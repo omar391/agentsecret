@@ -89,6 +89,7 @@ import {
 } from "./browser/chrome";
 import { BrowserActionReceiptStore } from "./browser/receipt-store";
 import { askYesNo, lastPassProfileHome } from "./confirm";
+import { DAEMON_HELP, runDaemonCommand } from "./daemon/commands";
 import {
   BrowserActionError,
   BrowserActionSetupError,
@@ -2616,6 +2617,11 @@ async function main() {
     console.log(
       "agentsecret providers bwp bind-profile --alias <alias> --fastflow-app-name <profile>   # ensure and bind a Fastflow Bitwarden profile locally after owner confirmation; identity stays in Keychain\nagentsecret providers op-sa configure --alias <alias>   # bind a scoped 1Password service-account token and vault locally; token stays in Keychain\nagentsecret providers lastpass configure --alias <alias>   # bind a private LastPass test-profile directory and account identity; authenticate it directly with lpass\nFor exact companion references, hosted secrets find and stdio MCP use the local provider only after the cloud authorizes the same alias/reference; output contains only status and reference.",
     );
+    console.log(DAEMON_HELP);
+    return;
+  }
+  if (command === "daemon") {
+    await runDaemonCommand(args, readSecretInput);
     return;
   }
   if (command === "login") {
