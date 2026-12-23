@@ -12,7 +12,7 @@ import {
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { createDaemon, type DaemonOptions } from "./daemon";
-import { readConfig } from "./config";
+import { markPortsLost, portsLost, prepareMark, readConfig } from "./config";
 import { PAGE_PORT, PROXY_PORT, ROOT } from "./paths";
 
 const SYSTEM_LIBRARY = "/usr/lib/libSystem.B.dylib";
@@ -119,6 +119,26 @@ export function serveOn(
   control.listen({ fd: fds.Control });
 }
 
+/** All of launchd's sockets, or none ever again under this address. */
+export function claimSockets(
+  stateDir: string,
+  library?: string,
+): Record<(typeof SOCKET_NAMES)[number], number> {
+  if (portsLost(stateDir)) throw new Error("ports_lost");
+  ffi(); // a Node without it says nothing about the ports
+  try {
+    const fds = SOCKET_NAMES.map((name) => [
+      name,
+      launchdSocket(name, library),
+    ]);
+    prepareMark(stateDir);
+    return Object.fromEntries(fds);
+  } catch (error) {
+    markPortsLost(stateDir);
+    throw error;
+  }
+}
+
 /** `daemon serve`: only launchd starts this, as the hidden user. */
 export function serve(): void {
   if (process.getuid!() === 0)
@@ -139,10 +159,7 @@ export function serve(): void {
     process.exit(1);
   });
   const config = readConfig(join(ROOT, "config"));
-  const fds = Object.fromEntries(
-    SOCKET_NAMES.map((name) => [name, launchdSocket(name)]),
-  ) as Record<(typeof SOCKET_NAMES)[number], number>;
-  serveOn(fds, {
+  serveOn(claimSockets(join(ROOT, "state")), {
     configDir: join(ROOT, "config"),
     stateDir: join(ROOT, "state"),
     clientDir: join(ROOT, "client"),

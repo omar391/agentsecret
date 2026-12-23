@@ -20,10 +20,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { accessRules } from "../cli/daemon/admin";
 import { callDaemon } from "../cli/daemon/commands";
-import { newPageHost } from "../cli/daemon/config";
+import { newPageHost, portsLost } from "../cli/daemon/config";
 import type { DaemonOptions } from "../cli/daemon/daemon";
 import { savePasskey } from "../cli/daemon/enrolment";
-import { launchdSocket, SOCKET_NAMES } from "../cli/daemon/serve";
+import { claimSockets, launchdSocket, SOCKET_NAMES } from "../cli/daemon/serve";
 import { fakeBws, send, SoftwarePasskey, VAULT_TOKEN } from "./daemon-helpers";
 
 const ffi = process.getBuiltinModule("node:ffi");
@@ -358,6 +358,45 @@ test(
     } finally {
       for (const socket of silent) socket.destroy();
       await s.close();
+    }
+  },
+);
+
+test(
+  "attack: once launchd could not give a port, the daemon stays down until an update",
+  { skip },
+  () => {
+    const folder = mkdtempSync(join(tmpdir(), "asd-"));
+    const set = (names: readonly string[]) => {
+      for (const name of SOCKET_NAMES) delete process.env[`FAKE_${name}`];
+      names.forEach(
+        (name, i) => (process.env[`FAKE_${name}`] = String(100 + i)),
+      );
+    };
+    try {
+      const library = fakeLibrary(folder);
+      set(SOCKET_NAMES);
+      assert.equal(claimSockets(folder, library).PageV6, 101);
+      assert.equal(portsLost(folder), false);
+      for (const missing of SOCKET_NAMES) {
+        set(SOCKET_NAMES.filter((name) => name !== missing));
+        assert.throws(
+          () => claimSockets(folder, library),
+          /launchd_socket_missing/,
+          missing,
+        );
+        set(SOCKET_NAMES); // the next, normal start
+        assert.throws(
+          () => claimSockets(folder, library),
+          /ports_lost/,
+          missing,
+        );
+        rmSync(join(folder, "ports-lost"));
+        assert.equal(claimSockets(folder, library).PageV4, 100);
+      }
+    } finally {
+      set([]);
+      rmSync(folder, { recursive: true, force: true });
     }
   },
 );

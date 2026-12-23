@@ -128,10 +128,13 @@ export function verifyAssertion(
     throw new Error("signature_invalid");
 }
 
-/** Sixty bits that stand for one passkey. The page shows it; root asks the owner to type it. */
-export function checkCode(passkey: Passkey): string {
+/**
+ * Sixty bits that stand for one passkey in one enrolment window. The page shows it; root asks the
+ * owner to type it. The window's random challenge keeps anyone from searching for a match beforehand.
+ */
+export function checkCode(passkey: Passkey, challenge: string): string {
   const digest = sha256(
-    `agentsecret-daemon-passkey-v1\0${passkey.credentialId}\0${passkey.publicKey}`,
+    `agentsecret-daemon-passkey-v1\0${challenge}\0${passkey.credentialId}\0${passkey.publicKey}`,
   );
   const letters = Array.from(
     digest.subarray(0, 12),

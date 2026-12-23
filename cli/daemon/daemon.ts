@@ -41,6 +41,8 @@ export interface DaemonOptions {
   proxyPort: number;
   providers?: Record<string, Provider>;
   now?: () => number;
+  /** Milliseconds on a clock that nobody can set. */
+  tick?: () => number;
   /** The user behind a control connection. Unknown callers must throw or return another ID. */
   peerUid?: (socket: Socket) => number;
 }
@@ -72,6 +74,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
     home: stateDir,
     server: options.bwsServer,
     now,
+    tick: options.tick ?? (() => performance.now()),
   });
 
   // Local tokens come from one private key and the grant's ID, so there is no token list to steal.

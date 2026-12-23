@@ -82,12 +82,13 @@ const plainCode = (typed: string) =>
   typed.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 /** Root only: let the page offer passkeys for ten minutes. */
-export function openEnrolment(configDir: string, now = Date.now()): void {
+export function openEnrolment(configDir: string, now = Date.now()): Window {
   const window: Window = {
     challenge: randomBytes(32).toString("base64url"),
     expiresAt: now + WINDOW_MS,
   };
   writeJson(windowFile(configDir), window, 0o640);
+  return window;
 }
 
 /** The window root opened, while it lasts. */
@@ -137,17 +138,22 @@ export function offerPasskey(
   passkey: Passkey,
   window: Window,
 ): { checkCode: string; stored: boolean } {
-  const code = checkCode(passkey);
+  const code = checkCode(passkey, window.challenge);
   const stored = window.wanted === plainCode(code);
   if (stored) writeJson(offeredFile(stateDir), passkey);
   return { checkCode: code, stored };
 }
 
 /** Root only: the offered passkey, if it is the one whose code the owner typed. */
-export function takePasskey(stateDir: string, typed: string): Passkey | null {
+export function takePasskey(
+  stateDir: string,
+  typed: string,
+  window: Window,
+): Passkey | null {
   const offered = readJson(offeredFile(stateDir));
   if (!isPasskey(offered)) return null;
-  return plainCode(checkCode(offered)) === plainCode(typed) ? offered : null;
+  const code = checkCode(offered, window.challenge);
+  return plainCode(code) === plainCode(typed) ? offered : null;
 }
 
 /** Reads the passkey, and returns the same object until its file changes. */

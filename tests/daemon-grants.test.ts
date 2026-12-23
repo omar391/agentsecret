@@ -389,13 +389,15 @@ test("attack: a program that enrols first, or floods enrolment, does not become 
   const r = await rig({ enrolled: false });
   const { configDir, stateDir } = r.options;
   try {
-    openEnrolment(configDir, r.clock.value);
+    const window = openEnrolment(configDir, r.clock.value);
     const attacker = new SoftwarePasskey(),
       owner = new SoftwarePasskey();
     assert.equal((await enrol(r, attacker)).stored, false);
     const mine = await enrol(r, owner);
-    assert.equal(mine.checkCode, checkCode(owner.record));
+    assert.equal(mine.checkCode, checkCode(owner.record, window.challenge));
     assert.equal(mine.stored, false);
+    // A code is worth nothing in another window, so nobody can look for a match beforehand.
+    assert.notEqual(checkCode(owner.record, "other"), mine.checkCode);
     for (const bad of ["", "ABCD", "AAAA-AAAA-AAAA-A"])
       assert.throws(
         () => expectPasskey(configDir, bad, r.clock.value),
@@ -407,11 +409,18 @@ test("attack: a program that enrols first, or floods enrolment, does not become 
     expectPasskey(configDir, typed, r.clock.value);
     for (let i = 0; i < 50; i++)
       assert.equal((await enrol(r, new SoftwarePasskey())).stored, false);
-    assert.equal(takePasskey(stateDir, typed), null);
+    assert.equal(takePasskey(stateDir, typed, window), null);
     assert.equal((await enrol(r, owner)).stored, true);
     assert.equal((await enrol(r, attacker)).stored, false);
-    assert.deepEqual(takePasskey(stateDir, typed), owner.record);
-    assert.equal(takePasskey(stateDir, checkCode(attacker.record)), null);
+    assert.deepEqual(takePasskey(stateDir, typed, window), owner.record);
+    assert.equal(
+      takePasskey(
+        stateDir,
+        checkCode(attacker.record, window.challenge),
+        window,
+      ),
+      null,
+    );
     // Even now nothing is in force: only root's own step stores a passkey.
     assert.equal(readPasskey(configDir), null);
     assert.equal(
@@ -419,7 +428,7 @@ test("attack: a program that enrols first, or floods enrolment, does not become 
       "signed_text_differs",
     );
     closeEnrolment(configDir, stateDir);
-    assert.equal(takePasskey(stateDir, typed), null);
+    assert.equal(takePasskey(stateDir, typed, window), null);
   } finally {
     await r.close();
   }

@@ -1,5 +1,6 @@
 /**
- * The part that runs as root: install, update and uninstall.
+ * The part that runs as root: the steps it is made of, install and enrolment. Update and uninstall
+ * are in files of their own.
  *
  * It runs only from a folder that root alone can write, from files whose SHA-256 was checked there
  * (see bootstrap.ts). Every change goes through `Admin`, which prints it and, in a dry run, stops
@@ -9,9 +10,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   chownSync,
-  existsSync,
   lstatSync,
-  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -19,12 +18,7 @@ import {
 import { join } from "node:path";
 import { VERSION } from "../../src/version";
 import { FILES, hashesIn } from "./bootstrap";
-import {
-  newPageHost,
-  pageOrigin,
-  readConfig,
-  type DaemonConfig,
-} from "./config";
+import { newPageHost, pageOrigin, readConfig, type Settings } from "./config";
 import {
   closeEnrolment,
   openEnrolment,
@@ -45,7 +39,7 @@ import {
   ROOT,
 } from "./paths";
 
-const quiet = (program: string, args: string[]) =>
+export const quiet = (program: string, args: string[]) =>
   spawnSync(program, args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -80,9 +74,23 @@ export class Admin {
       this.print("  (skipped: not needed or not possible)");
     }
   }
+  /** launchd may finish stopping a service after it has answered. */
+  waitUntilUnloaded(service: string): void {
+    for (let i = 0; !this.dry && i < 40; i++) {
+      if (quiet("/bin/launchctl", ["print", service]).status !== 0) return;
+      spawnSync("/bin/sleep", ["0.5"]);
+    }
+  }
   write(file: string, content: string, mode: number, gid = 0): void {
     this.print(`  write ${file} (root:${gid || "wheel"}, ${mode.toString(8)})`);
-    if (this.dry) return;
+    if (!this.dry) this.store(file, content, mode, gid);
+  }
+  protected store(
+    file: string,
+    content: string,
+    mode: number,
+    gid: number,
+  ): void {
     const next = `${file}.new`;
     rmSync(next, { force: true });
     writeFileSync(next, content, { mode, flag: "wx" });
@@ -232,9 +240,9 @@ export function summary(
   ];
 }
 
-const configText = (config: DaemonConfig) => JSON.stringify(config);
+export const configText = (config: Settings) => JSON.stringify(config);
 
-function copyPrograms(admin: Admin, from: string): void {
+export function copyPrograms(admin: Admin, from: string): void {
   for (const [source, target] of [
     ["node", "bin/node"],
     ["bws", "bin/bws"],
@@ -348,115 +356,6 @@ export const accessRules = (account: string) => [
   `user:${account} allow read,file_inherit,only_inherit`,
 ];
 
-/** Whether launchd has held the ports all along and can go on doing so through an update. */
-export const portsStayHeld = (): boolean =>
-  existsSync(PLIST) &&
-  readFileSync(PLIST, "utf8") === launchdPlist() &&
-  quiet("/bin/launchctl", ["print", `system/${LABEL}`]).status === 0;
-
-/**
- * Replace the programs. If the ports were or will be free for even a moment, another program could
- * have served the page's address, so that address and its passkey are given up for new ones.
- * Returns whether a new passkey is needed.
- */
-export function update(
-  admin: Admin,
-  input: { from: string; token?: string; config: DaemonConfig; held: boolean },
-): boolean {
-  const { from, token, config, held } = input;
-  const gid = admin.dry ? 0 : lstatSync(`${ROOT}/config`).gid;
-  admin.say("1. Replace the programs");
-  copyPrograms(admin, from);
-  if (token) admin.write(`${ROOT}/config/bws-token`, token, 0o640, gid);
-  admin.say("2. Restart");
-  if (held) {
-    admin.run("/bin/launchctl", "kickstart", "-k", `system/${LABEL}`);
-    return false;
-  }
-  admin.say(
-    "  The ports close for a moment, so the page gets a new address and needs a new passkey.",
-  );
-  admin.attempt("/bin/launchctl", "bootout", `system/${LABEL}`);
-  admin.run("/bin/rm", "-f", `${ROOT}/config/passkey.json`);
-  admin.write(
-    `${ROOT}/config/config.json`,
-    configText({ ...config, pageHost: newPageHost() }),
-    0o640,
-    gid,
-  );
-  admin.write(PLIST, launchdPlist(), 0o644);
-  admin.run("/bin/launchctl", "bootstrap", "system", PLIST);
-  return true;
-}
-
-/** What an uninstall looks up on this Mac. Tests supply their own. */
-export interface Traces {
-  /** The hidden user's number, only if install made that user. */
-  accountId(): string | undefined;
-  /** User and group records that install made. */
-  records(): string[];
-  /** Folders macOS made for that user under /private/var/folders. */
-  systemFolders(id: string): string[];
-  parts(): string[];
-}
-
-const thisMac: Traces = {
-  accountId() {
-    const read = [".", "-read", `/Users/${ACCOUNT}`, "UniqueID", "RealName"];
-    const record = quiet("/usr/bin/dscl", read).stdout;
-    const id = /^UniqueID: (4\d\d)$/m.exec(record)?.[1];
-    return record.includes(ACCOUNT_NOTE) ? id : undefined;
-  },
-  records: () =>
-    [`/Users/${ACCOUNT}`, `/Groups/${ACCOUNT}`].filter((path) =>
-      quiet("/usr/bin/dscl", [".", "-read", path, "RealName"]).stdout.includes(
-        ACCOUNT_NOTE,
-      ),
-    ),
-  systemFolders(id) {
-    const where = ["/private/var/folders", "-mindepth", "2", "-maxdepth", "2"];
-    const found = quiet("/usr/bin/find", [...where, "-type", "d", "-user", id]);
-    return found.stdout.split("\n").filter(Boolean);
-  },
-  parts: existingParts,
-};
-
-/**
- * No step may stop the ones after it. Secrets go first. The programs go last, so that the same
- * command can be run again if this one was interrupted.
- */
-export function uninstall(admin: Admin, traces: Traces = thisMac): void {
-  const id = traces.accountId();
-  const folders = id ? traces.systemFolders(id) : [];
-  admin.say("1. Stop the service");
-  admin.attempt("/bin/launchctl", "bootout", `system/${LABEL}`);
-  if (id) admin.attempt("/usr/bin/pkill", "-9", "-u", id);
-  admin.say("2. Remove the token and everything else the daemon stored");
-  for (const name of ["config", "state", "client", "run"])
-    admin.attempt("/bin/rm", "-rf", `${ROOT}/${name}`);
-  admin.say("3. Remove the service definition, the account and the programs");
-  admin.attempt("/bin/rm", "-f", PLIST);
-  for (const folder of folders) admin.attempt("/bin/rm", "-rf", folder);
-  for (const record of traces.records())
-    admin.attempt("/usr/bin/dscl", ".", "-delete", record);
-  admin.attempt("/bin/rm", "-rf", ROOT);
-  if (admin.dry) return;
-
-  const kept = folders.filter((folder) => existsSync(folder));
-  if (kept.length)
-    admin.say(
-      `macOS protects its own caches for the removed user, even from root, and kept: ${kept.join(", ")}. The daemon never stored anything there.`,
-    );
-  const left = traces.parts();
-  if (left.length)
-    throw new Error(
-      `Still there: ${left.join(", ")}. Run the uninstall again.`,
-    );
-  admin.say(
-    "Removed. Now revoke the machine account's access token in Bitwarden.",
-  );
-}
-
 /**
  * Root stores the one passkey whose check code the owner types. `ask` reads a line from the
  * terminal. Without a match nothing is stored.
@@ -470,7 +369,7 @@ export async function enrol(
   const { configDir, stateDir } = places;
   const address = `${pageOrigin(readConfig(configDir).pageHost)}/enrol`;
   closeEnrolment(configDir, stateDir);
-  openEnrolment(configDir);
+  const window = openEnrolment(configDir);
   try {
     say(
       `\nIn the owner's account, open exactly this address and create the passkey with Touch ID:\n\n  ${address}\n`,
@@ -488,7 +387,7 @@ export async function enrol(
         continue;
       }
       for (const end = Date.now() + patienceMs; Date.now() < end;) {
-        const passkey = takePasskey(stateDir, typed);
+        const passkey = takePasskey(stateDir, typed, window);
         if (passkey) {
           savePasskey(configDir, passkey);
           say("The passkey is stored.");

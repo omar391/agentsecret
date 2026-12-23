@@ -1,5 +1,5 @@
 /** `agentsecret daemon ...`: the owner's side of the Mac daemon. */
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -10,15 +10,15 @@ import {
   enrol,
   install,
   ownerAccount,
-  portsStayHeld,
   summary,
-  uninstall,
-  update,
 } from "./admin";
 import { adminCommand, checkRunningFrom, SUDO } from "./bootstrap";
-import { readConfig } from "./config";
+import { readSettings } from "./config";
+import { readPasskey } from "./enrolment";
 import { CONTROL_SOCKET, PROXY_PORT, ROOT } from "./paths";
 import { serve } from "./serve";
+import { uninstall } from "./uninstall";
+import { portFacts, portsStayHeld, update } from "./update";
 
 export const DAEMON_HELP = `agentsecret daemon install --files <folder> --owner <account> [--bws-server <https origin>] [--dry-run]   # macOS: check node, bws and cli.mjs in that folder, then print the one admin command; it may run from another admin account
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
@@ -33,6 +33,7 @@ export function callDaemon(
   command: string,
   input: Record<string, unknown> = {},
   path = CONTROL_SOCKET,
+  patienceMs = 40_000,
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let text = "";
@@ -42,7 +43,7 @@ export function callDaemon(
     socket.setEncoding("utf8").on("data", (chunk: string) => {
       text += chunk;
     });
-    socket.setTimeout(40_000, () =>
+    socket.setTimeout(patienceMs, () =>
       socket.destroy(new Error("daemon_timeout")),
     );
     socket.on("error", (error: NodeJS.ErrnoException) =>
@@ -64,9 +65,10 @@ const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitForDaemon(): Promise<void> {
-  for (let i = 0; i < 40; i++) {
+  // launchd accepts the connection even while the daemon is down, so limit each try.
+  for (const end = Date.now() + 40_000; Date.now() < end;) {
     try {
-      await callDaemon("status");
+      await callDaemon("status", {}, CONTROL_SOCKET, 4000);
       return;
     } catch {
       await pause(500);
@@ -137,8 +139,8 @@ async function change(
       else
         for (const held of [true, false]) {
           console.log(held ? "If the ports stay open:" : "\nIf not:");
-          const config = { ownerUid: 0, ownerName: "", pageHost: "" };
-          update(admin, { from, config, held });
+          const settings = { ownerUid: 0, ownerName: "" };
+          update(admin, { from, settings, held, gid: 0 });
         }
       console.log("Dry run: nothing changed.\n");
     }
@@ -169,18 +171,23 @@ async function change(
       throw error;
     }
   } else {
-    const config = readConfig(`${ROOT}/config`);
-    const account = { uid: config.ownerUid, name: config.ownerName };
-    summary(account, config.bwsServer, from).forEach((line) =>
+    const settings = readSettings(`${ROOT}/config`);
+    const account = { uid: settings.ownerUid, name: settings.ownerName };
+    summary(account, settings.bwsServer, from).forEach((line) =>
       console.log(line),
     );
     const token = options["new-token"]
       ? await readToken(readHidden)
       : undefined;
-    const held = portsStayHeld();
+    const answering = await callDaemon("status", {}, CONTROL_SOCKET, 5000).then(
+      () => true,
+      () => false,
+    );
+    const held = portsStayHeld(settings, portFacts(answering));
+    const { gid } = lstatSync(`${ROOT}/config`);
+    update(admin, { from, token, settings, held, gid });
     needsPasskey =
-      update(admin, { from, token, config, held }) ||
-      Boolean(options["new-passkey"]);
+      Boolean(options["new-passkey"]) || !readPasskey(`${ROOT}/config`);
   }
   await waitForDaemon();
   if (needsPasskey) {

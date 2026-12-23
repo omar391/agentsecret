@@ -12,7 +12,7 @@ import { join } from "node:path";
 export interface Vault {
   name(id: string): Promise<string>;
   value(id: string): Promise<string>;
-  /** The provider refused this key: read it again soon, but keep it until that works. */
+  /** The provider refused this key: read it again soon, but keep it meanwhile. */
   recheck(id: string): void;
   /** Drop every cached key, and any read still running. */
   forget(): void;
@@ -20,12 +20,19 @@ export interface Vault {
 
 const KEEP_MS = 10 * 60_000;
 const RETRY_MS = 30_000;
+/** Without a successful read for this long, a key is refused: its secret may have been deleted. */
+const TRUST_MS = 60 * 60_000;
+/** A provider that keeps answering 401 or 403 causes at most one extra read in this time. */
+const RECHECK_MS = 5 * 60_000;
 const NAMES_PER_MINUTE = 10;
 
 interface Entry {
   name: string;
   value: string;
+  /** When bws last returned this key, on both clocks. Nothing but a new read changes these. */
   readAt: number;
+  readTick: number;
+  stale?: boolean;
 }
 
 export class BwsVault implements Vault {
@@ -43,17 +50,28 @@ export class BwsVault implements Vault {
       home: string;
       server?: string;
       now: () => number;
+      /** Milliseconds on a clock that nobody can set. */
+      tick: () => number;
     },
   ) {}
+
+  /**
+   * The larger of two ages. The wall clock counts time asleep but can be set back; the other cannot
+   * be set but may pause while the Mac sleeps.
+   */
+  #age(entry: Entry): number {
+    const { now, tick } = this.options;
+    return Math.max(now() - entry.readAt, tick() - entry.readTick);
+  }
 
   /**
    * A printable form for the approval text: odd characters show as escapes. Any program running as
    * the owner can cause this read without approval, so it runs alone and a few times a minute.
    */
   async name(id: string): Promise<string> {
-    const now = this.options.now();
+    const now = this.options.tick();
     if (this.#naming) throw new Error("vault_busy");
-    this.#named = this.#named.filter((at) => Math.abs(now - at) < 60_000);
+    this.#named = this.#named.filter((at) => now - at < 60_000);
     if (this.#named.length >= NAMES_PER_MINUTE)
       throw new Error("too_many_requests");
     this.#named.push(now); // before the read, so failures count too
@@ -70,30 +88,33 @@ export class BwsVault implements Vault {
   }
 
   async value(id: string): Promise<string> {
-    const now = this.options.now();
     const entry = this.#entries.get(id);
-    if (entry && now - entry.readAt < KEEP_MS) return entry.value;
-    if (now < (this.#retryAt.get(id) ?? 0)) {
-      if (entry) return entry.value;
-      throw new Error("vault_unavailable");
-    }
+    if (entry && !entry.stale && this.#age(entry) < KEEP_MS) return entry.value;
+    if (this.options.tick() < (this.#retryAt.get(id) ?? 0))
+      return this.#kept(id, new Error("vault_unavailable"));
     const round = this.#round;
     try {
       const read = await this.#read(id);
       if (round === this.#round) this.#entries.set(id, read);
       return read.value;
     } catch (error) {
-      if (round === this.#round) this.#retryAt.set(id, now + RETRY_MS);
-      const kept = this.#entries.get(id);
-      if (kept) return kept.value;
-      throw error;
+      if (round === this.#round)
+        this.#retryAt.set(id, this.options.tick() + RETRY_MS);
+      return this.#kept(id, error);
     }
+  }
+
+  /** The last key bws returned, while that is recent enough; otherwise fail with `reason`. */
+  #kept(id: string, reason: unknown): string {
+    const entry = this.#entries.get(id);
+    if (entry && this.#age(entry) < TRUST_MS) return entry.value;
+    this.#entries.delete(id);
+    throw reason;
   }
 
   recheck(id: string): void {
     const entry = this.#entries.get(id);
-    if (entry && this.options.now() - entry.readAt > RETRY_MS)
-      entry.readAt = -Infinity;
+    if (entry && this.#age(entry) > RECHECK_MS) entry.stale = true;
   }
 
   forget(): void {
@@ -116,7 +137,10 @@ export class BwsVault implements Vault {
   }
 
   async #run(id: string): Promise<Entry> {
-    const { bws, tokenFile, home, server, now } = this.options;
+    const { bws, tokenFile, home, server, now, tick } = this.options;
+    // Age counts from before the read, not after it.
+    const readAt = now();
+    const readTick = tick();
     let output: string;
     try {
       const token = readFileSync(tokenFile, "utf8").trim();
@@ -159,6 +183,6 @@ export class BwsVault implements Vault {
     // It becomes an HTTP header, so allow visible characters only.
     if (!/^[\x21-\x7e]{8,8192}$/.test(value))
       throw new Error("secret_value_unusable");
-    return { name: secret.key, value, readAt: now() };
+    return { name: secret.key, value, readAt, readTick };
   }
 }

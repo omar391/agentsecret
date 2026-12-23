@@ -200,7 +200,8 @@ export interface Rig {
   origin: string;
   passkey: SoftwarePasskey;
   seen: { headers: IncomingHttpHeaders; url: string; body: string }[];
-  clock: { value: number };
+  /** `value` is the wall clock. `tick` is the clock nobody can set; it follows unless given. */
+  clock: { value: number; tick?: number };
   restart(): void;
   stopProvider(): void;
   close(): Promise<void>;
@@ -230,7 +231,7 @@ export async function rig({
   const handlers: { page?: RequestListener; proxy?: RequestListener } = {};
   const page = await listen((q, s) => handlers.page!(q, s));
   const proxy = await listen((q, s) => handlers.proxy!(q, s));
-  const clock = { value: Date.now() };
+  const clock: Rig["clock"] = { value: Date.now() };
   const fake: Provider = {
     origin: `http://127.0.0.1:${upstream.port}`,
     header: "authorization",
@@ -249,6 +250,7 @@ export async function rig({
     proxyPort: proxy.port,
     providers: { openai: fake },
     now: () => clock.value,
+    tick: () => clock.tick ?? clock.value,
   };
   const passkey = new SoftwarePasskey();
   if (enrolled) savePasskey(options.configDir, passkey.record);

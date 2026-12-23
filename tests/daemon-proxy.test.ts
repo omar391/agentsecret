@@ -358,6 +358,61 @@ test("a cached key outlives a new request and a vault outage, but not a revoke",
   }
 });
 
+test("attack: a key is refused an hour after its last good read, whatever the clock or the provider says", async () => {
+  let status = 200;
+  const r = await rig({
+    provider: (_, response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end("{}");
+    },
+  });
+  const call = async (token: string) =>
+    (await send(r.proxyPort, PATH, { headers: auth(token) })).status;
+  const runs = () =>
+    readFileSync(join(r.folder, "bws-runs"), "utf8").trim().split("\n").length;
+  const minute = 60_000;
+  try {
+    const token = await granted(r, { perDay: 1000 });
+    r.clock.tick = 0;
+    assert.equal(await call(token), 200);
+    writeFileSync(join(r.folder, "bws-broken"), "");
+    // The provider's refusals ask for a new read, but do not make the old one look recent.
+    status = 401;
+    for (const at of [6, 20, 40, 59]) {
+      r.clock.tick = at * minute;
+      assert.equal(await call(token), 401, `${at} minutes`);
+    }
+    r.clock.value -= 20 * 86_400_000;
+    r.clock.tick = 61 * minute;
+    assert.equal(await call(token), 502, "set back");
+    r.clock.tick += minute;
+    assert.equal(await call(token), 502, "stays refused");
+    rmSync(join(r.folder, "bws-broken"));
+    status = 200;
+    r.clock.tick += minute;
+    assert.equal(await call(token), 200, "a good read brings it back");
+    // Asleep: the settable clock moved on and the other did not.
+    writeFileSync(join(r.folder, "bws-broken"), "");
+    r.clock.value += 61 * minute;
+    assert.equal(await call(token), 502, "after sleep");
+    rmSync(join(r.folder, "bws-broken"));
+    r.clock.tick += minute;
+    assert.equal(await call(token), 200);
+    status = 403;
+    const before = runs();
+    for (let i = 0; i < 50; i++) {
+      r.clock.tick += 10_000;
+      await call(token);
+    }
+    assert.ok(
+      runs() - before <= 2,
+      `${runs() - before} reads in 8 minutes of refusals`,
+    );
+  } finally {
+    await r.close();
+  }
+});
+
 test("streams pass through unbuffered with little added delay", async () => {
   const r = await rig({
     provider: async (_, response) => {

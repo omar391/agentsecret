@@ -22,8 +22,6 @@ import {
   launchdPlist,
   ownerAccount,
   summary,
-  uninstall,
-  update,
 } from "../cli/daemon/admin";
 import {
   adminCommand,
@@ -39,7 +37,7 @@ import {
   readPasskey,
 } from "../cli/daemon/enrolment";
 import { checkCode } from "../cli/daemon/passkey";
-import { BWS, NODE, PLIST, ROOT } from "../cli/daemon/paths";
+import { BWS, NODE } from "../cli/daemon/paths";
 import { SoftwarePasskey, VAULT_TOKEN } from "./daemon-helpers";
 
 const mac = process.platform === "darwin" ? false : "macOS only";
@@ -224,42 +222,6 @@ test(
     }),
 );
 
-test(
-  "attack: once the ports were free, the page gets a new address and the old passkey goes",
-  { skip: mac },
-  () => {
-    const plan = (held: boolean) => {
-      const lines: string[] = [];
-      const admin = new Admin(true, (line) => lines.push(line));
-      const config = {
-        ownerUid: 501,
-        ownerName: "someone",
-        pageHost: newPageHost(),
-      };
-      return {
-        again: update(admin, { from: "<staged>", config, held }),
-        text: lines.join("\n"),
-      };
-    };
-    const released = plan(false);
-    assert.equal(released.again, true);
-    const order = [
-      "bootout",
-      "config/passkey.json",
-      "write /Library/AgentSecret/config/config.json",
-      "bootstrap system",
-    ].map((part) => released.text.indexOf(part));
-    assert.ok(
-      order.every((at, i) => at > (order[i - 1] ?? -1)),
-      released.text,
-    );
-    const held = plan(true);
-    assert.equal(held.again, false);
-    assert.doesNotMatch(held.text, /bootout|passkey|config\.json/);
-    assert.notEqual(newPageHost(), newPageHost());
-  },
-);
-
 test("attack: a fixed or missing page address in the settings stops the daemon", () =>
   inFolder((folder) => {
     const config = {
@@ -400,7 +362,7 @@ test("attack: only the passkey whose code the owner types is stored, and the win
     const attacker = new SoftwarePasskey().record,
       owner = new SoftwarePasskey().record;
     /** Pages that keep offering their passkeys, as the real one does. */
-    const session = async (answers: string[]) => {
+    const session = async (answers: (() => string)[]) => {
       const said: string[] = [];
       const pages = setInterval(() => {
         try {
@@ -417,7 +379,7 @@ test("attack: only the passkey whose code the owner types is stored, and the win
       try {
         return {
           stored: await enrol(
-            async () => answers.shift() ?? "",
+            async () => answers.shift()?.() ?? "",
             (line) => said.push(line),
             places,
             400,
@@ -428,11 +390,22 @@ test("attack: only the passkey whose code the owner types is stored, and the win
         clearInterval(pages);
       }
     };
-    const wrong = await session(["nonsense", "AAAA-AAAA-AAAA"]);
+    const wrong = await session([() => "nonsense", () => "AAAA-AAAA-AAAA"]);
     assert.equal(wrong.stored, false);
     assert.ok(wrong.said.includes(`http://${pageHost}:47640/enrol`));
     assert.equal(readPasskey(places.configDir), null);
-    assert.equal((await session([checkCode(owner)])).stored, true);
+    assert.equal(
+      (
+        await session([
+          () =>
+            checkCode(
+              owner,
+              enrolmentWindow(places.configDir, Date.now()).challenge,
+            ),
+        ])
+      ).stored,
+      true,
+    );
     assert.deepEqual(readPasskey(places.configDir), owner);
     assert.deepEqual(
       [
@@ -442,156 +415,3 @@ test("attack: only the passkey whose code the owner types is stored, and the win
       ["config.json", "passkey.json"],
     );
   }));
-
-/** Runs the real rm on a copy of the layout; account and service commands only change a list. */
-class PracticeAdmin extends Admin {
-  readonly done: string[] = [];
-  constructor(
-    readonly base: string,
-    readonly records: Set<string>,
-    readonly stopAt?: string,
-  ) {
-    super(false, (line) => this.said.push(line));
-  }
-  readonly said: string[] = [];
-  protected override execute(program: string, args: string[]): boolean {
-    const step = [program, ...args].join(" ");
-    if (this.stopAt && step.includes(this.stopAt)) throw new Cut();
-    this.done.push(step);
-    if (program === "/usr/bin/dscl") return this.records.delete(args[2]!);
-    if (program !== "/bin/rm") return false; // as when the service is already gone
-    const here = args.map((arg) =>
-      arg.startsWith("/Library/") ? this.base + arg : arg,
-    );
-    assert.ok(here.slice(1).every((path) => path.startsWith(this.base)));
-    return spawnSync(program, here).status === 0;
-  }
-}
-class Cut extends Error {}
-
-function layout(base: string) {
-  const root = base + ROOT,
-    plist = base + PLIST;
-  for (const name of ["config", "state/tmp", "client", "run", "bin", "app"])
-    mkdirSync(join(root, name), { recursive: true });
-  for (const name of [
-    "config/bws-token",
-    "state/grants.json",
-    "bin/node",
-    "app/cli.mjs",
-  ])
-    writeFileSync(join(root, name), "synthetic");
-  mkdirSync(join(base, "/Library/LaunchDaemons"));
-  writeFileSync(plist, "");
-  const cache = join(base, "folders/zz/abc");
-  mkdirSync(join(cache, "C/com.apple.trustd"), { recursive: true });
-  // The owner-immutable flag makes rm fail with "Operation not permitted", as macOS's protection does.
-  execFileSync("/usr/bin/chflags", ["uchg", join(cache, "C/com.apple.trustd")]);
-  const records = new Set(["/Users/_agentsecret", "/Groups/_agentsecret"]);
-  const traces = {
-    accountId: () => (records.has("/Users/_agentsecret") ? "470" : undefined),
-    records: () => [...records],
-    systemFolders: () => [cache].filter((path) => existsSync(path)),
-    parts: () => [
-      ...[root, plist].filter((path) => existsSync(path)),
-      ...records,
-    ],
-  };
-  return {
-    root,
-    plist,
-    cache,
-    records,
-    traces,
-    unlock: () => execFileSync("/usr/bin/chflags", ["-R", "nouchg", cache]),
-  };
-}
-
-test(
-  "a folder that macOS will not delete does not stop the uninstall",
-  { skip: mac },
-  () =>
-    inFolder((base) => {
-      const { root, plist, cache, records, traces, unlock } = layout(base);
-      try {
-        const admin = new PracticeAdmin(base, records);
-        uninstall(admin, traces);
-        assert.deepEqual(
-          [existsSync(root), existsSync(plist), records.size],
-          [false, false, 0],
-        );
-        assert.ok(existsSync(cache));
-        assert.ok(admin.said.some((line) => line.includes(`kept: ${cache}`)));
-        const at = (part: string) =>
-          admin.done.findIndex((step) => step.includes(part));
-        assert.ok(
-          at(`${ROOT}/config`) < at(PLIST) && at(PLIST) < at(cache),
-          "secrets first",
-        );
-        assert.equal(admin.done.at(-1), `/bin/rm -rf ${ROOT}`);
-        uninstall(new PracticeAdmin(base, records), traces); // again, with nothing left
-      } finally {
-        unlock();
-      }
-    }),
-);
-
-test(
-  "an uninstall cut short anywhere is finished by running it again",
-  { skip: mac },
-  async () => {
-    for (const stopAt of [
-      "pkill",
-      "/state",
-      PLIST,
-      "folders/zz",
-      "/Users/_agentsecret",
-      "/Groups/_agentsecret",
-    ])
-      await inFolder((base) => {
-        const { root, plist, records, traces, unlock } = layout(base);
-        try {
-          const cut = new PracticeAdmin(base, records, stopAt);
-          cut.attempt = (program, ...args) => {
-            try {
-              cut.run(program, ...args);
-            } catch (error) {
-              if (error instanceof Cut) throw error;
-            }
-          };
-          assert.throws(() => uninstall(cut, traces), Cut, stopAt);
-          assert.ok(
-            existsSync(join(root, "bin/node")) &&
-              existsSync(join(root, "app/cli.mjs")),
-            "the same command still works",
-          );
-          uninstall(new PracticeAdmin(base, records), traces);
-          assert.deepEqual(
-            [existsSync(root), existsSync(plist), records.size],
-            [false, false, 0],
-            stopAt,
-          );
-        } finally {
-          unlock();
-        }
-      });
-  },
-);
-
-test("an uninstall names whatever is left", { skip: mac }, () =>
-  inFolder((base) => {
-    const { root, records, traces, unlock } = layout(base);
-    execFileSync("/usr/bin/chflags", ["uchg", join(root, "bin/node")]);
-    try {
-      assert.throws(
-        () => uninstall(new PracticeAdmin(base, records), traces),
-        (error: Error) =>
-          error.message.includes(root) && !error.message.includes("/Users/"),
-      );
-      assert.equal(existsSync(join(root, "config")), false);
-    } finally {
-      execFileSync("/usr/bin/chflags", ["nouchg", join(root, "bin/node")]);
-      unlock();
-    }
-  }),
-);

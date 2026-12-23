@@ -45,7 +45,7 @@ async function enrolAndApprove(
   command: Rig["daemon"]["command"],
 ) {
   const { configDir, stateDir } = r.options;
-  openEnrolment(configDir);
+  const window = openEnrolment(configDir);
   await page.goto(`${origin}/enrol`);
   await page
     .getByRole("button", { name: "Create passkey with Touch ID" })
@@ -53,8 +53,8 @@ async function enrolAndApprove(
   const shown = (await page.locator("strong").textContent())!;
   expectPasskey(configDir, shown);
   await page.getByText("Go back to the admin install window.").waitFor();
-  const passkey = takePasskey(stateDir, shown)!;
-  assert.equal(checkCode(passkey), shown);
+  const passkey = takePasskey(stateDir, shown, window)!;
+  assert.equal(checkCode(passkey, window.challenge), shown);
   savePasskey(configDir, passkey);
   const proposal = (await command({
     command: "grant.propose",
