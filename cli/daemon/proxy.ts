@@ -37,6 +37,7 @@ const STATUS: Record<string, number> = {
   vault_reply_invalid: 502,
   secret_value_unusable: 502,
   provider_unreachable: 502,
+  provider_reply_refused: 502,
   reply_encoded: 502,
 };
 
@@ -196,13 +197,15 @@ export function createProxy(options: {
         target,
         { path: request.url, method: "POST", headers, agent, timeout: IDLE_MS },
         (reply) => {
-          const status = reply.statusCode ?? 502;
-          if (status === 401 || status === 403) vault.forget(fields.secretId); // perhaps the key was changed
+          const status = reply.statusCode ?? 0;
+          if (status === 401 || status === 403) vault.recheck(fields.secretId); // perhaps the key was changed
           const stop = (reason: string) =>
             once(() => {
               upstream.destroy();
               fail(new Error(reason));
             });
+          if (status < 200 || status > 599)
+            return stop("provider_reply_refused");
           if (
             reply.headers["content-encoding"] &&
             reply.headers["content-encoding"] !== "identity"
@@ -236,6 +239,10 @@ export function createProxy(options: {
           reply.on("error", () => stop("provider_unreachable"));
         },
       );
+      upstream.on("upgrade", (_, socket) => {
+        socket.destroy();
+        once(() => fail(new Error("provider_reply_refused")));
+      });
       upstream.on("timeout", () => upstream.destroy());
       upstream.on("error", () =>
         once(() => fail(new Error("provider_unreachable"))),

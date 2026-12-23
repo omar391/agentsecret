@@ -56,6 +56,8 @@ function wholeNumber(value: unknown, most: number, code: string): number {
 export class GrantBook {
   #grants: Grant[] = [];
   #proposals = new Map<string, Proposal>();
+  /** Grants already checked, and against which passkey. The passkey object changes with its file. */
+  #checked = new WeakMap<Grant, Passkey>();
 
   constructor(
     private readonly options: {
@@ -96,6 +98,7 @@ export class GrantBook {
   #genuine(grant: Grant): boolean {
     const passkey = this.options.passkey();
     if (!passkey) return false;
+    if (this.#checked.get(grant) === passkey) return true;
     try {
       if (grant.text !== this.#text(grant)) return false;
       verifyAssertion(grant.approval, {
@@ -103,6 +106,7 @@ export class GrantBook {
         challenge: challengeFor(grant.id, grant.text),
         passkey,
       });
+      this.#checked.set(grant, passkey);
       return true;
     } catch {
       return false;
