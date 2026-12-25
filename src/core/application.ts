@@ -765,23 +765,30 @@ async function configureVaultConnect(
     !/^[A-Za-z0-9_-]{1,64}$/.test(input.name)
   )
     throw new HttpError(400, "invalid_vault_connection_alias");
-  if (config.type === "bitwarden") await prepareBitwardenProject(config);
   const id = random(24);
+  const link = {
+    id,
+    alias: input.name,
+    provider: config.type,
+    revision: 1,
+  };
+  if (config.type === "bitwarden")
+    await authority(env, principal.tenant, {
+      op: "configure_vault_connect",
+      principal,
+      connection: link,
+      preflight: true,
+    });
   const envelope = await encryptConfig(config, principal.tenant, env, {
     accountId: principal.tenant,
     connectionId: id,
     revision: 1,
   });
+  if (config.type === "bitwarden") await prepareBitwardenProject(config);
   const created = await authority(env, principal.tenant, {
     op: "configure_vault_connect",
     principal,
-    connection: {
-      id,
-      alias: input.name,
-      provider: config.type,
-      revision: 1,
-      envelope,
-    },
+    connection: { ...link, envelope },
   });
   return json({ status: "created", connection: created });
 }
@@ -1790,14 +1797,21 @@ async function routes(
         if (request.method === "PATCH" && !old)
           throw new HttpError(404, "vault_connection_not_found");
         const config = validateVault(input.config);
-        if (config.type === "bitwarden") await prepareBitwardenProject(config);
         const id = old?.id || random(24);
         const revision = (old?.revision || 0) + 1;
+        if (config.type === "bitwarden")
+          await authority(env, principal.tenant, {
+            op: "save_connection",
+            principal,
+            connection: { id, alias: input.alias, revision },
+            preflight: true,
+          });
         const envelope = await encryptConfig(config, principal.tenant, env, {
           accountId: principal.tenant,
           connectionId: id,
           revision,
         });
+        if (config.type === "bitwarden") await prepareBitwardenProject(config);
         const time = now();
         const connection = {
           id,

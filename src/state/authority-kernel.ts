@@ -3027,6 +3027,8 @@ export class AuthorityKernel {
           )
         )
           throw new HttpError(409, "vault_connection_alias_exists");
+        // Asked before anything is done at the provider: every check, no write.
+        if (c.preflight) return true;
         this.put("vault:connections", [
           ...connections.filter((item) => item.id !== next.id),
           next,
@@ -3844,7 +3846,7 @@ export class AuthorityKernel {
           !["bitwarden", "onepassword-service-account"].includes(
             next.provider,
           ) ||
-          !next.envelope
+          (!c.preflight && !next.envelope)
         )
           throw new HttpError(400, "invalid_vault_connection");
         // Create only: a configure login can never replace or re-key an existing link.
@@ -3856,6 +3858,7 @@ export class AuthorityKernel {
         )
           throw new HttpError(409, "vault_connection_revision_conflict");
         this.assertConfigureCapacity(grantId, family, "vault_connection");
+        if (c.preflight) return true;
         const at = now();
         const createdVia = { kind: "cli_login" as const, grantId, at };
         this.put("vault:connections", [
