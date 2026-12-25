@@ -132,8 +132,8 @@ Any program running as you can ask for a grant, and so can learn the name of a s
 ## Which account
 
 - **No project (shortest).** `daemon add` creates the project `agentsecret`. The machine account that made it can also write to it, so whoever gets the token can add and change keys, not only read them.
-- **Read only (stricter).** Create a project yourself, give the machine account "Can read" on it and on nothing else, add keys in Bitwarden, and use `daemon grant`. `daemon add` then refuses.
-- **One project with "Can read, write"** works with `daemon add` too. With several projects, `daemon add` uses the oldest one named `agentsecret`, and refuses if none has that name. AgentSecret never deletes a project; two setups at the same moment can leave a second `agentsecret`. It is usually empty, but check that it holds no secrets before you delete it in Bitwarden.
+- **Read only (stricter).** Create a project yourself, give the machine account "Can read" on it and on nothing else, add keys in Bitwarden, and use `daemon grant`. `daemon add` then refuses. This holds while that is the only project the account sees.
+- **One project with "Can read, write"** works with `daemon add` too. With several projects, `daemon add` uses the one named `agentsecret` and leaves the others alone; if none has that name, it creates it. Among several of that name it takes the oldest that the account may write. If your plan is at its project limit, Bitwarden refuses the creation: then name a writable project `agentsecret`. AgentSecret never deletes a project; two setups at the same moment can leave a second `agentsecret`. It is usually empty, but check that it holds no secrets before you delete it in Bitwarden.
 
 ## What it does not stop
 
