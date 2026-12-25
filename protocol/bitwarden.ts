@@ -355,7 +355,7 @@ export async function chooseProject(
   }
   const mine = usable(session, created);
   // Another call may have created one at the same moment. All of them use the oldest; the other
-  // stays, empty, because deleting could destroy a key that someone has just saved in it.
+  // stays, because deleting it could destroy a key that someone has just saved in it.
   const oldest = await listProjects(transport, session).then(
     async (now) => (await ownProjects(session, now))[0],
     () => undefined,
