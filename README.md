@@ -124,7 +124,8 @@ rather than silently degrading. 1Password Connect is deferred.
 A Bitwarden Secrets Manager connection needs only a machine-account access token.
 When it sees no project, AgentSecret creates one named `agentsecret`; the account
 can then write to it. With one project, that one is used unchanged, so a
-read-only account stays read-only.
+read-only account stays read-only. With several, the oldest one named
+`agentsecret` is used.
 
 ## CLI and MCP
 

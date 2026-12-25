@@ -43,6 +43,7 @@ test("new secrets go to the only project, or the only one called agentsecret", a
   for (const [names, chosen] of [
     [["ci"], 0],
     [["ci", "agentsecret"], 1],
+    [["ci", "agentsecret", "agentsecret"], 1], // the oldest of that name
     [[], 0], // an older connection that has no project yet
   ]) {
     const bws = use(t, { names });
@@ -50,33 +51,48 @@ test("new secrets go to the only project, or the only one called agentsecret", a
     assert.equal(saved.verified, true);
     assert.deepEqual(bws.secrets[0].projectIds, [bws.projects[chosen].id]);
   }
-  for (const names of [
-    ["ci", "web"],
-    ["agentsecret", "agentsecret"],
-  ]) {
-    const bws = use(t, { names });
-    await assert.rejects(
-      unit.createBitwardenSecret(config, "title", "value-1"),
-      refused("bitwarden_project_ambiguous", 409),
-    );
-    assert.deepEqual(writes(bws), []);
-  }
+  const bws = use(t, { names: ["ci", "web"] });
+  await assert.rejects(
+    unit.createBitwardenSecret(config, "title", "value-1"),
+    refused("bitwarden_project_ambiguous", 409),
+  );
+  assert.deepEqual(writes(bws), []);
 });
 
-test("two connections at the same moment leave one project", async (t) => {
+test("projects of the same age are told apart by ID", async (t) => {
+  const bws = use(t, { names: ["agentsecret", "agentsecret"] });
+  for (const project of bws.projects)
+    project.creationDate = "2026-01-01T00:00:00Z";
+  const [first] = bws.projects.map((project) => project.id).sort();
+  bws.projects.sort((a, b) => b.id.localeCompare(a.id));
+  await unit.createBitwardenSecret(config, "title", "value-1");
+  assert.deepEqual(bws.secrets[0].projectIds, [first]);
+});
+
+test("two connections at the same moment delete nothing and agree on the oldest", async (t) => {
   const bws = use(t, { raceFirstLists: true });
   await Promise.all([
     unit.prepareBitwardenProject(config),
     unit.prepareBitwardenProject(config),
   ]);
+  assert.deepEqual(bws.names(), ["agentsecret", "agentsecret"]);
   assert.equal(
-    writes(bws).filter((request) => request.url.endsWith("/projects")).length,
-    2,
+    bws.requests.some((request) => request.url.includes("delete")),
+    false,
   );
-  assert.deepEqual(bws.names(), ["agentsecret"]);
   const oldest = bws.projects[0].id;
   await unit.createBitwardenSecret(config, "title", "value-1");
   assert.deepEqual(bws.secrets[0].projectIds, [oldest]);
+});
+
+test("a project list without its data creates nothing", async (t) => {
+  const bws = use(t, { noData: true });
+  await assert.rejects(
+    unit.createBitwardenSecret(config, "title", "value-1"),
+    refused("invalid_bitwarden_response", 502),
+  );
+  await unit.prepareBitwardenProject(config);
+  assert.deepEqual(writes(bws), []);
 });
 
 test("a bad token refuses the connection with a plain code", async (t) => {
@@ -89,10 +105,16 @@ test("a bad token refuses the connection with a plain code", async (t) => {
     assert.deepEqual(writes(bws), []);
   }
   const bws = use(t);
-  await assert.rejects(
-    unit.prepareBitwardenProject({ ...config, accessToken: "0.cut-short" }),
-    refused("invalid_bitwarden_configuration", 400),
-  );
+  const [head] = ACCESS_TOKEN.split(":");
+  for (const [accessToken, code] of [
+    ["0.cut-short", "invalid_bitwarden_configuration"],
+    [`${head}:AAAAAAAA`, "invalid_bitwarden_seed"], // a truncated seed
+    [`${head}:not!base64`, "invalid_encoding"],
+  ])
+    await assert.rejects(
+      unit.prepareBitwardenProject({ ...config, accessToken }),
+      refused(code, 400),
+    );
   // Not an access token at all: stored as before, and no provider is asked.
   await unit.prepareBitwardenProject({
     ...config,

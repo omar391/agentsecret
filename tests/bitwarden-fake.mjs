@@ -41,7 +41,7 @@ export function decrypt(value, key) {
 
 /**
  * `names` are the projects the machine account sees. `refuse` answers `status` to "sign-in",
- * "project" or "secret"; `raceFirstLists` holds the first two project lists until both arrived.
+ * "project" or "secret"; `noData` answers a project list without its `data`; `raceFirstLists` holds the first two project lists until both arrived.
  */
 export function fakeBitwarden({
   names = [],
@@ -52,6 +52,7 @@ export function fakeBitwarden({
   secretId = randomUUID(),
   raceFirstLists = false,
   losesReadBack = false,
+  noData = false,
 } = {}) {
   const org = randomUUID();
   const key = randomBytes(64);
@@ -102,18 +103,13 @@ export function fakeBitwarden({
         state.projects.push(made);
         return Response.json(made);
       }
-      const seen = { data: [...state.projects] };
+      const seen = noData ? {} : { data: [...state.projects] };
       if (raceFirstLists && ++lists <= 2)
         await new Promise((resolve) => {
           waiting.push(resolve);
           if (waiting.length === 2) waiting.forEach((go) => go());
         });
       return Response.json(seen);
-    }
-    if (pathname.endsWith("/projects/delete")) {
-      const ids = JSON.parse(body);
-      state.projects = state.projects.filter((item) => !ids.includes(item.id));
-      return Response.json({ data: ids.map((id) => ({ id, error: "" })) });
     }
     if (pathname.endsWith(`/organizations/${org}/secrets`)) {
       if (refuse === "secret") return no();

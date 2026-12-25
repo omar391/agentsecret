@@ -63,11 +63,9 @@ export async function prepareBitwardenProject(
   } catch (error) {
     if (bitwarden.refusedByBitwarden(error))
       throw new HttpError(400, "bitwarden_token_rejected");
-    const { code } = error as HttpError;
-    if (
-      code === "invalid_bitwarden_configuration" ||
-      code === "invalid_bitwarden_encrypted_payload"
-    )
+    // 400: the token cannot work, such as a truncated or garbled one.
+    const { status, code } = error as HttpError;
+    if (status === 400 || code === "invalid_bitwarden_encrypted_payload")
       throw error;
     return;
   }

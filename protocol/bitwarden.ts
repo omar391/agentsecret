@@ -290,7 +290,10 @@ async function listProjects(
   const projects = await providerJson(transport, projectsUrl(session), {
     headers: bearer(session),
   });
-  return Array.isArray(projects.data) ? projects.data : [];
+  // Only a real empty list may lead to creating a project.
+  if (!Array.isArray(projects.data))
+    throw new HttpError(502, "invalid_bitwarden_response");
+  return projects.data;
 }
 
 /** The listed projects called `agentsecret`, oldest first. */
@@ -318,8 +321,8 @@ async function ownProjects(
 /**
  * The project new secrets go to. None visible: create one called `agentsecret`
  * (`POST /organizations/{id}/projects` with the encrypted name, as in bitwarden/server's
- * ProjectsController). One: that one, unchanged. Several: the only one called `agentsecret`,
- * otherwise refuse to guess.
+ * ProjectsController). One: that one, unchanged. Several: the oldest one called `agentsecret`;
+ * with none of that name, refuse to guess. It never deletes a project.
  */
 export async function chooseProject(
   transport: Transport,
@@ -329,8 +332,7 @@ export async function chooseProject(
   if (listed.length === 1) return usable(session, listed[0]);
   if (listed.length) {
     const named = await ownProjects(session, listed);
-    if (named.length !== 1)
-      throw new HttpError(409, "bitwarden_project_ambiguous");
+    if (!named.length) throw new HttpError(409, "bitwarden_project_ambiguous");
     return usable(session, named[0]);
   }
   const headers = {
@@ -352,20 +354,13 @@ export async function chooseProject(
     throw error;
   }
   const mine = usable(session, created);
-  // Another call may have created one at the same moment. All of them keep the oldest, and a
-  // call that lost removes only the empty project it has just made.
+  // Another call may have created one at the same moment. All of them use the oldest; the other
+  // stays, empty, because deleting could destroy a key that someone has just saved in it.
   const oldest = await listProjects(transport, session).then(
     async (now) => (await ownProjects(session, now))[0],
     () => undefined,
   );
-  if (!oldest || oldest.id === mine.id) return mine;
-  const winner = usable(session, oldest);
-  await providerJson(transport, session.apiUrl + "/projects/delete", {
-    method: "POST",
-    headers,
-    body: JSON.stringify([mine.id]),
-  }).catch(() => {});
-  return winner;
+  return oldest ? usable(session, oldest) : mine;
 }
 
 /**

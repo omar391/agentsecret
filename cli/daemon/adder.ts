@@ -1,8 +1,9 @@
 /**
  * The daemon's one write to Bitwarden: store a new provider key that its owner typed.
  *
- * It only creates. It never reads a value back to the caller, changes or deletes a secret, and it
- * answers with the new ID or a short code. The key reaches Bitwarden encrypted over HTTPS, not
+ * It only creates: the secret, and the `agentsecret` project when the account has none. It never
+ * reads a value back to the caller, never changes or deletes anything, and answers with the new ID
+ * or a short code. The key reaches Bitwarden encrypted over HTTPS, not
  * through `bws`, which takes a value only as an argument that every local account can see.
  */
 import { readFileSync } from "node:fs";
