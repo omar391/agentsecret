@@ -133,7 +133,7 @@ Any program running as you can ask for a grant, and so can learn the name of a s
 
 - **No project (shortest).** `daemon add` creates the project `agentsecret`. The machine account that made it can also write to it, so whoever gets the token can add and change keys, not only read them.
 - **Read only (stricter).** Create a project yourself, give the machine account "Can read" on it and on nothing else, add keys in Bitwarden, and use `daemon grant`. `daemon add` then refuses.
-- **One project with "Can read, write"** works with `daemon add` too. With several projects, `daemon add` uses the one named `agentsecret`, and refuses if there is none or more than one.
+- **One project with "Can read, write"** works with `daemon add` too. With several projects, `daemon add` uses the oldest one named `agentsecret`, and refuses if none has that name. AgentSecret never deletes a project; two setups at the same moment can leave an empty second `agentsecret`, which you may delete in Bitwarden.
 
 ## What it does not stop
 
@@ -143,6 +143,7 @@ Any program running as you can ask for a grant, and so can learn the name of a s
 - **An address other than the printed one.** An old or false page, for example at plain `localhost:47640`, can show anything. It cannot approve a grant, but it could show a false code during the install.
 - **Time without the service.** In safe mode, or when an administrator has switched the service off, launchd may not hold the ports, and the daemon cannot notice that afterwards. Uninstall and install again before you approve anything.
 - **The passkey is not proven to be a Touch ID key.** Browsers do not vouch for that. The code you type proves only that it is the key made on the page you saw.
+- **A key typed into `daemon add` passes through your terminal and the `agentsecret` process you run.** A hostile program running as you could read it there, or replace either one. For a valuable key, add it in Bitwarden itself and use `daemon grant`.
 - **Any program running as you can ask `daemon add`** to store a value of its own, and to create the `agentsecret` project if there is none. It cannot use the key without your Touch ID, so read the name and ID before you approve.
 - **Anything with admin rights** gets everything the daemon holds, including the token's right to write.
 - **FileVault is not required.** Without it, someone who takes the Mac can read the Bitwarden token from the disk. Limit the machine account to one project, and revoke its token if the Mac is lost.

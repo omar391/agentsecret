@@ -22,6 +22,15 @@ under the MIT license ([protocol/LICENSE-MIT.md](protocol/LICENSE-MIT.md)).
 These components must not import, link or bundle AGPL server modules; the
 repository's automated import and bundle checks enforce that boundary.
 
+The CLI bundles these shared helpers, which live under `src/` and are MIT like
+the CLI that carries them. They are not AGPL server modules:
+
+- `src/security/primitives.ts` (also used by `protocol/bitwarden.ts`)
+- `src/security/browser-grant.ts`
+- `src/security/connector.ts` (its type-only imports are not bundled)
+- `src/constants.ts`
+- `src/version.ts`
+
 ## Third-party dependencies
 
 Runtime TypeScript dependencies and their licenses:
