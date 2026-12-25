@@ -169,13 +169,17 @@ export function VaultsTab({ c }: { c: AppController }) {
                 onChange={(e) => setBwsToken(e.target.value)}
                 placeholder="0.2a8f...:base64seed=="
               />
+              <p>
+                The machine account needs no project. If it has none,
+                AgentSecret creates one named agentsecret.
+              </p>
             </div>
           )}
 
           {vaultSaveStatus === "error" && (
             <p className="notice notice-error" role="alert">
-              Vault connection was not saved. Verify the configuration and
-              server keyring.
+              Vault connection was not saved. Check the access token, that the
+              provider is reachable, and the server keyring.
             </p>
           )}
           {["bitwarden_password", "lastpass"].includes(vaultProvider) && (

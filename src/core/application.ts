@@ -82,7 +82,11 @@ import {
   type Envelope,
 } from "../vaults/encryption";
 import { referenceContainsValue, validateVault } from "../vaults/manager";
-import { isBitwardenAccessToken, resolveBitwarden } from "../bitwarden/client";
+import {
+  isBitwardenAccessToken,
+  prepareBitwardenProject,
+  resolveBitwarden,
+} from "../bitwarden/client";
 import {
   findSecretByReference,
   findSecretByTitle,
@@ -761,6 +765,7 @@ async function configureVaultConnect(
     !/^[A-Za-z0-9_-]{1,64}$/.test(input.name)
   )
     throw new HttpError(400, "invalid_vault_connection_alias");
+  if (config.type === "bitwarden") await prepareBitwardenProject(config);
   const id = random(24);
   const envelope = await encryptConfig(config, principal.tenant, env, {
     accountId: principal.tenant,
@@ -1785,6 +1790,7 @@ async function routes(
         if (request.method === "PATCH" && !old)
           throw new HttpError(404, "vault_connection_not_found");
         const config = validateVault(input.config);
+        if (config.type === "bitwarden") await prepareBitwardenProject(config);
         const id = old?.id || random(24);
         const revision = (old?.revision || 0) + 1;
         const envelope = await encryptConfig(config, principal.tenant, env, {
