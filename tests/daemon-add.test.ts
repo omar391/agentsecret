@@ -16,7 +16,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { adminCommand, adminRun } from "../cli/daemon/bootstrap";
+import { adminCommand, adminRun, hashesIn } from "../cli/daemon/bootstrap";
 import { add, callDaemon } from "../cli/daemon/commands";
 import { setup } from "../cli/daemon/setup";
 // @ts-expect-error plain JavaScript fixture, shared with the .mjs tests
@@ -289,13 +289,39 @@ test(
       const folder = args[5]!;
       const rest = ["install", "--owner", owner];
       assert.deepEqual(args.slice(4), ["agentsecret", folder, ...rest]);
-      assert.deepEqual(args, adminRun(folder, rest, i.deps.pinned));
+      assert.deepEqual(args, adminRun(hashesIn(folder), folder, rest));
       assert.ok(
         adminCommand(folder, rest, i.deps.pinned).includes(args[3]!),
         "the same script as the printed command",
       );
       assert.match(i.said(), /Check every line/);
       assert.match(i.said(), /agentsecret daemon add --name/);
+    } finally {
+      i.close();
+    }
+  },
+);
+
+test(
+  "attack: cli.mjs swapped during setup cannot make the shown hash differ from the enforced one",
+  { skip: mac },
+  async () => {
+    const i = installer();
+    try {
+      const { node, bws } = i.deps.pinned!;
+      i.deps.pinned = {
+        node,
+        // Read while the programs are being checked, after the folder was hashed.
+        get bws() {
+          writeFileSync(join(i.folder, "cli.mjs"), "swapped");
+          return bws;
+        },
+      };
+      await i.start();
+      const shown = /cli\.mjs \S+ {2}SHA-256 ([0-9a-f]{64})/.exec(
+        i.said(),
+      )![1]!;
+      assert.ok(i.ran[0]![1][3]!.includes(`"${shown}  cli.mjs"`));
     } finally {
       i.close();
     }

@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { ownerAccount, summary } from "./admin";
-import { adminRun, SUDO } from "./bootstrap";
+import { adminRun, checkedHashes, SUDO } from "./bootstrap";
 import { callDaemon, checkedServer } from "./commands";
 import { PLIST, ROOT } from "./paths";
 
@@ -59,17 +59,15 @@ export async function setup(
   const bwsServer = checkedServer(values["bws-server"]);
   const owner = ownerAccount(values.owner ?? deps.account());
   const folder = realpathSync(values.files);
-  const args = adminRun(
-    folder,
-    [
-      "install",
-      "--owner",
-      owner.name,
-      ...(bwsServer ? ["--bws-server", bwsServer] : []),
-    ],
-    deps.pinned,
-  );
-  summary(owner, bwsServer, folder).forEach(deps.say);
+  // Hashed once: the summary and the command root runs cannot disagree.
+  const hashes = checkedHashes(folder, deps.pinned);
+  const args = adminRun(hashes, folder, [
+    "install",
+    "--owner",
+    owner.name,
+    ...(bwsServer ? ["--bws-server", bwsServer] : []),
+  ]);
+  summary(owner, bwsServer, hashes).forEach(deps.say);
   deps.say(
     `\nRunning the admin command of docs/mac-daemon.md with ${SUDO}. It asks for your password, then for the token.\n`,
   );

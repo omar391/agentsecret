@@ -65,9 +65,9 @@ export const hashesIn = (folder: string): Hashes => ({
 });
 
 /** Check the user's own files first, so a wrong file is found before any password is typed. */
-function checkedHashes(
+export function checkedHashes(
   folder: string,
-  pinned: { node: string; bws: string },
+  pinned: { node: string; bws: string } = PINNED,
 ): Hashes {
   const hashes = hashesIn(folder);
   for (const name of ["node", "bws"] as const)
@@ -86,15 +86,15 @@ export const adminCommand = (
   pinned = PINNED,
 ): string => adminCommandFor(checkedHashes(folder, pinned), folder, args);
 
-/** The same command as arguments, for `daemon setup` to run without a shell in between. */
+/**
+ * The same command as arguments, for `daemon setup` to run without a shell in between. It takes
+ * hashes already made, so what the owner was shown is what root enforces.
+ */
 export const adminRun = (
+  hashes: Hashes,
   folder: string,
   args: string[],
-  pinned = PINNED,
-): string[] => [
-  "-k",
-  ...adminArgv(checkedHashes(folder, pinned), folder, args),
-];
+): string[] => ["-k", ...adminArgv(hashes, folder, args)];
 
 /** As root, refuse to go on unless we ourselves run from a folder that only root can change. */
 export function checkRunningFrom(

@@ -26,6 +26,7 @@ import {
 import {
   adminCommand,
   adminCommandFor,
+  hashesIn,
   adminScript,
   checkRunningFrom,
   ROOT_HOME,
@@ -194,7 +195,7 @@ test(
         encoding: "utf8",
       }).trim();
       const owner = ownerAccount(me);
-      const plain = summary(owner, undefined, folder).join("\n");
+      const plain = summary(owner, undefined, hashesIn(folder)).join("\n");
       for (const part of [
         `${me} (${owner.uid})`,
         NODE.version,
@@ -206,7 +207,9 @@ test(
         assert.ok(plain.includes(part), part);
       assert.doesNotMatch(plain, /WARNING/);
       assert.match(
-        summary(owner, "https://vault.evil.example", folder).join("\n"),
+        summary(owner, "https://vault.evil.example", hashesIn(folder)).join(
+          "\n",
+        ),
         /https:\/\/vault\.evil\.example\n.*WARNING/,
       );
       for (const bad of [

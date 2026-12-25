@@ -12,7 +12,7 @@ import {
   ownerAccount,
   summary,
 } from "./admin";
-import { adminCommand, checkRunningFrom, SUDO } from "./bootstrap";
+import { adminCommand, checkRunningFrom, hashesIn, SUDO } from "./bootstrap";
 import { readSettings } from "./config";
 import { readPasskey } from "./enrolment";
 import { CONTROL_SOCKET, PROXY_PORT, ROOT } from "./paths";
@@ -163,7 +163,9 @@ async function change(
   let needsPasskey = true;
   if (owner) {
     checkFree();
-    summary(owner, bwsServer, from).forEach((line) => console.log(line));
+    summary(owner, bwsServer, hashesIn(from)).forEach((line) =>
+      console.log(line),
+    );
     const token = await readToken(readHidden);
     try {
       install(admin, { from, owner, bwsServer, token });
@@ -176,7 +178,7 @@ async function change(
   } else {
     const settings = readSettings(`${ROOT}/config`);
     const account = { uid: settings.ownerUid, name: settings.ownerName };
-    summary(account, settings.bwsServer, from).forEach((line) =>
+    summary(account, settings.bwsServer, hashesIn(from)).forEach((line) =>
       console.log(line),
     );
     const token = options["new-token"]
@@ -283,7 +285,7 @@ const ADD_HELP: Record<string, string> = {
   vault_token_rejected:
     "Bitwarden refused the machine-account token. Replace it with `daemon update --new-token`.",
   bitwarden_project_ambiguous:
-    'The machine account sees several projects. Leave it one, or name exactly one of them "agentsecret".',
+    'The machine account sees several projects. Leave it one, or name one of them "agentsecret".',
   bitwarden_project_create_rejected:
     'Bitwarden refused to create a project. Check your plan\'s project limit, or give the machine account "Can read, write" on a project.',
   save_outcome_unknown:

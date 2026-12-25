@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../../src/version";
-import { FILES, hashesIn } from "./bootstrap";
+import { FILES, type Hashes } from "./bootstrap";
 import { newPageHost, pageOrigin, readConfig, type Settings } from "./config";
 import {
   closeEnrolment,
@@ -220,9 +220,8 @@ export function ownerAccount(name: string | undefined): Owner {
 export function summary(
   owner: Owner,
   bwsServer: string | undefined,
-  from: string,
+  hashes: Hashes,
 ): string[] {
-  const hashes = hashesIn(from);
   const versions = { node: NODE.version, bws: BWS.version, "cli.mjs": VERSION };
   return [
     "Check every line. Press Ctrl-C to stop; nothing has changed yet.",
