@@ -17,10 +17,13 @@ import { readSettings } from "./config";
 import { readPasskey } from "./enrolment";
 import { CONTROL_SOCKET, PROXY_PORT, ROOT } from "./paths";
 import { serve } from "./serve";
+import { setup } from "./setup";
 import { uninstall } from "./uninstall";
 import { portFacts, portsStayHeld, update } from "./update";
 
-export const DAEMON_HELP = `agentsecret daemon install --files <folder> --owner <account> [--bws-server <https origin>] [--dry-run]   # macOS: check node, bws and cli.mjs in that folder, then print the one admin command; it may run from another admin account
+export const DAEMON_HELP = `agentsecret daemon setup --files <folder> [--owner <account>] [--bws-server <https origin>]   # macOS, in a terminal: check the files, then install and create the passkey, asking for your password
+agentsecret daemon add --name <name> --provider <anthropic|openai|openrouter> --per-day <calls> --days <days>   # hidden prompt for the key; stores it in Bitwarden and asks you to approve its use
+agentsecret daemon install --files <folder> --owner <account> [--bws-server <https origin>] [--dry-run]   # macOS: check node, bws and cli.mjs in that folder, then print the one admin command; it may run from another admin account
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
 agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
 agentsecret daemon grant --name <name> --provider <anthropic|openai|openrouter> --secret <Bitwarden secret ID> --per-day <calls> --days <days>   # opens a request that you approve with Touch ID
@@ -102,7 +105,7 @@ type Options = {
   "new-passkey"?: boolean;
 };
 
-function checkedServer(value?: string): string | undefined {
+export function checkedServer(value?: string): string | undefined {
   if (value === undefined) return undefined;
   const url = new URL(value);
   if (url.protocol !== "https:" || url.origin !== value.replace(/\/$/, ""))
@@ -238,9 +241,9 @@ function remove(options: Options): void {
   }
 }
 
-async function grant(
-  values: Record<string, string | boolean | undefined>,
-): Promise<void> {
+type Values = Record<string, string | boolean | undefined>;
+
+async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
   const { name, provider, secret } = values;
   const request = {
     name,
@@ -249,7 +252,11 @@ async function grant(
     perDay: Number(values["per-day"]),
     days: Number(values.days),
   };
-  const { id, text, url } = (await callDaemon("grant.propose", request)) as {
+  const { id, text, url } = (await callDaemon(
+    "grant.propose",
+    request,
+    socket,
+  )) as {
     id: string;
     text: string;
     url: string;
@@ -257,7 +264,7 @@ async function grant(
   console.log(`${text}\n\nApprove it within 5 minutes: ${url}`);
   for (;;) {
     await pause(1000);
-    const { state } = (await callDaemon("grant.state", { id })) as {
+    const { state } = (await callDaemon("grant.state", { id }, socket)) as {
       state: string;
     };
     if (state === "approved") break;
@@ -265,6 +272,61 @@ async function grant(
   console.log(
     `Approved. Base URL: http://127.0.0.1:${PROXY_PORT}  API key: the content of ${ROOT}/client/${name}`,
   );
+}
+
+/** What to do about the daemon's short codes from `secret.add`. */
+const ADD_HELP: Record<string, string> = {
+  vault_account_read_only:
+    'The machine account may only read its project. In Bitwarden, give it "Can read, write" on that project, or create the secret there yourself and use `daemon grant --secret`.',
+  vault_write_refused:
+    'Bitwarden refused the new secret. Check that the machine account has "Can read, write" on the project and that your plan has room.',
+  vault_token_rejected:
+    "Bitwarden refused the machine-account token. Replace it with `daemon update --new-token`.",
+  bitwarden_project_ambiguous:
+    'The machine account sees several projects. Leave it one, or name exactly one of them "agentsecret".',
+  bitwarden_project_create_rejected:
+    'Bitwarden refused to create a project. Check your plan\'s project limit, or give the machine account "Can read, write" on a project.',
+  save_outcome_unknown:
+    "Bitwarden may or may not hold the secret. Look there before you try again.",
+};
+
+/** `daemon add`: hidden prompt, create in Bitwarden, then the usual Touch ID grant. */
+export async function add(
+  values: Values,
+  readHidden: () => Promise<string>,
+  socket = CONTROL_SOCKET,
+): Promise<void> {
+  const { name, provider } = values;
+  const limits = {
+    perDay: Number(values["per-day"]),
+    days: Number(values.days),
+  };
+  if (!name || !provider || !limits.perDay || !limits.days)
+    throw new Error(`Usage:\n${DAEMON_HELP}`);
+  console.error(`Paste the ${provider} API key. It is not shown.`);
+  const value = (await readHidden()).trim();
+  let secretId: string;
+  try {
+    ({ secretId } = (await callDaemon(
+      "secret.add",
+      { name, provider, value, ...limits },
+      socket,
+      65_000,
+    )) as { secretId: string });
+  } catch (error) {
+    const help = ADD_HELP[(error as Error).message];
+    if (help) console.error(help);
+    throw error;
+  }
+  console.log(`Stored in Bitwarden as secret ${secretId}.`);
+  try {
+    await grant({ ...values, secret: secretId }, socket);
+  } catch (error) {
+    console.error(
+      `Not approved. The secret stays in Bitwarden. To ask again:\n\nagentsecret daemon grant --name ${name} --provider ${provider} --secret ${secretId} --per-day ${limits.perDay} --days ${limits.days}`,
+    );
+    throw error;
+  }
 }
 
 export async function runDaemonCommand(
@@ -278,6 +340,18 @@ export async function runDaemonCommand(
     options: T,
   ) => parseArgs({ args: rest, options, strict: true }).values;
   switch (action) {
+    case "setup":
+      return setup(parse({ files: word, owner: word, "bws-server": word }));
+    case "add":
+      return add(
+        parse({
+          name: word,
+          provider: word,
+          "per-day": word,
+          days: word,
+        }),
+        readHidden,
+      );
     case "install":
       return change(
         "install",

@@ -15,7 +15,9 @@ import {
 import type { RequestListener } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
+import type { Transport } from "../../protocol/bitwarden";
 import { VERSION } from "../../src/version";
+import { secretAdder } from "./adder";
 import { pageOrigin } from "./config";
 import { passkeyReader } from "./enrolment";
 import { GrantBook } from "./grants";
@@ -40,6 +42,8 @@ export interface DaemonOptions {
   pagePort: number;
   proxyPort: number;
   providers?: Record<string, Provider>;
+  /** How requests reach Bitwarden. Tests replace it; otherwise Node's own fetch. */
+  fetch?: Transport;
   now?: () => number;
   /** Milliseconds on a clock that nobody can set. */
   tick?: () => number;
@@ -116,6 +120,16 @@ export function createDaemon(options: DaemonOptions): Daemon {
     return found;
   };
 
+  const addSecret = secretAdder({
+    tokenFile: join(configDir, "bws-token"),
+    server: options.bwsServer,
+    fetch: options.fetch ?? fetch,
+    providers,
+    grants,
+    audit,
+    tick: options.tick ?? (() => performance.now()),
+  });
+
   const commands: Record<string, (input: Record<string, unknown>) => unknown> =
     {
       status: () => ({
@@ -126,6 +140,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
         proxy: `http://127.0.0.1:${proxyPort}`,
         page: origin,
       }),
+      "secret.add": addSecret,
       "grant.propose": async (input) => {
         const { id, name, text } = await grants.propose(input);
         audit.write({ event: "grant_requested", grant: name });

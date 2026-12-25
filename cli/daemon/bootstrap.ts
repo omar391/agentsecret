@@ -41,23 +41,22 @@ export function adminScript(hashes: Hashes): string {
 /** `-k` makes sudo ask for the password and leave no ticket for later commands to use. */
 export const SUDO = "/usr/bin/sudo -k";
 
+/** What `sudo -k` runs: the script, then the folder and the daemon's arguments. */
+const adminArgv = (hashes: Hashes, folder: string, args: string[]) => [
+  "/bin/bash",
+  "-c",
+  adminScript(hashes),
+  "agentsecret",
+  folder,
+  ...args,
+];
+
 /** The whole command. For one release only the folder and the arguments differ between Macs. */
 export const adminCommandFor = (
   hashes: Hashes,
   folder: string,
   args: string[],
-): string =>
-  [
-    SUDO,
-    ...[
-      "/bin/bash",
-      "-c",
-      adminScript(hashes),
-      "agentsecret",
-      folder,
-      ...args,
-    ].map(quote),
-  ].join(" ");
+): string => [SUDO, ...adminArgv(hashes, folder, args).map(quote)].join(" ");
 
 export const hashesIn = (folder: string): Hashes => ({
   node: sha256(join(folder, "node")),
@@ -66,19 +65,36 @@ export const hashesIn = (folder: string): Hashes => ({
 });
 
 /** Check the user's own files first, so a wrong file is found before any password is typed. */
-export function adminCommand(
+function checkedHashes(
   folder: string,
-  args: string[],
-  pinned = { node: NODE.sha256, bws: BWS.sha256 },
-): string {
+  pinned: { node: string; bws: string },
+): Hashes {
   const hashes = hashesIn(folder);
   for (const name of ["node", "bws"] as const)
     if (hashes[name] !== pinned[name])
       throw new Error(
         `${join(folder, name)} is not the pinned official ${name} build.`,
       );
-  return adminCommandFor(hashes, folder, args);
+  return hashes;
 }
+
+const PINNED = { node: NODE.sha256, bws: BWS.sha256 };
+
+export const adminCommand = (
+  folder: string,
+  args: string[],
+  pinned = PINNED,
+): string => adminCommandFor(checkedHashes(folder, pinned), folder, args);
+
+/** The same command as arguments, for `daemon setup` to run without a shell in between. */
+export const adminRun = (
+  folder: string,
+  args: string[],
+  pinned = PINNED,
+): string[] => [
+  "-k",
+  ...adminArgv(checkedHashes(folder, pinned), folder, args),
+];
 
 /** As root, refuse to go on unless we ourselves run from a folder that only root can change. */
 export function checkRunningFrom(

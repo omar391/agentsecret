@@ -122,17 +122,23 @@ export class GrantBook {
     this.options.changed?.();
   }
 
-  async propose(input: Record<string, unknown>): Promise<Proposal> {
+  /** Refuse a request that could not be proposed, before anything is done for it. */
+  check({ name, perDay, days }: Record<string, unknown>): string {
     if (!this.options.passkey()) throw new Error("no_passkey");
-    const { name, kind, fields, perDay, days } = input;
     if (typeof name !== "string" || !NAME.test(name))
       throw new Error("name_invalid");
     wholeNumber(perDay, 100_000, "daily_limit_invalid");
     wholeNumber(days, 365, "days_invalid");
-    if (!fields || typeof fields !== "object" || Array.isArray(fields))
-      throw new Error("fields_invalid");
     this.#prune();
     this.#checkRoom(name);
+    return name;
+  }
+
+  async propose(input: Record<string, unknown>): Promise<Proposal> {
+    const { kind, fields, perDay, days } = input;
+    const name = this.check(input);
+    if (!fields || typeof fields !== "object" || Array.isArray(fields))
+      throw new Error("fields_invalid");
     const prepared = await this.#kind(kind).prepare(
       fields as Record<string, unknown>,
     );
