@@ -170,8 +170,9 @@ export function VaultsTab({ c }: { c: AppController }) {
                 placeholder="0.2a8f...:base64seed=="
               />
               <p>
-                The machine account needs no project. If it has none,
-                AgentSecret creates one named agentsecret.
+                The machine account needs no project. New keys go to its only
+                project, otherwise to one named agentsecret, which AgentSecret
+                creates when needed.
               </p>
             </div>
           )}

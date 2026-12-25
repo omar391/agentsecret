@@ -69,7 +69,7 @@ export async function prepareBitwardenProject(
       throw error;
     return;
   }
-  await bitwarden.chooseProject(providerFetch, session).catch(() => {});
+  await bitwarden.ensureProject(providerFetch, session).catch(() => {});
 }
 
 /**

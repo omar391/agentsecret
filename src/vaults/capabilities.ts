@@ -48,7 +48,7 @@ const CAPABILITIES: Record<ProviderMode, ProviderCapabilities> = {
     verifyAfterWrite: true,
     delete: false,
     reason:
-      "Authenticated read, and create-only writes by the owner (dashboard or an owner-approved configure login) into the machine account's only project, or the oldest one named agentsecret (created when there is none), verified by reading back. Agent writes, update and delete are unsupported.",
+      "Authenticated read, and create-only writes by the owner (dashboard or an owner-approved configure login) into the machine account's only project, otherwise its project named agentsecret (created when needed), verified by reading back. Agent writes, update and delete are unsupported.",
   },
   "bitwarden-password-manager": {
     status: "requires-companion",

@@ -284,10 +284,8 @@ const ADD_HELP: Record<string, string> = {
     'Bitwarden refused the new secret. Check that the machine account has "Can read, write" on the project and that your plan has room.',
   vault_token_rejected:
     "Bitwarden refused the machine-account token. Replace it with `daemon update --new-token`.",
-  bitwarden_project_ambiguous:
-    'The machine account sees several projects. Leave it one, or name one of them "agentsecret".',
   bitwarden_project_create_rejected:
-    'Bitwarden refused to create a project. Check your plan\'s project limit, or give the machine account "Can read, write" on a project.',
+    'Bitwarden refused to create the project "agentsecret"; your plan may be at its project limit. Give the machine account "Can read, write" on a project named "agentsecret", or leave it only one project that it may write.',
   save_outcome_unknown:
     "Bitwarden may or may not hold the secret. Look there before you try again.",
 };

@@ -141,6 +141,17 @@ test("daemon add stores a new key and asks for the usual approval, and the value
   }
 });
 
+test("daemon add makes its own project next to several others", async () => {
+  const w = await world({ names: ["a", "b"] });
+  try {
+    await w.secretAdd();
+    assert.deepEqual(w.bws.names(), ["a", "b", "agentsecret"]);
+    assert.deepEqual(w.bws.secrets[0].projectIds, [w.bws.projects[2].id]);
+  } finally {
+    await w.close();
+  }
+});
+
 test("daemon add answers with an ID only", async () => {
   const w = await world();
   try {
@@ -192,7 +203,10 @@ test("failures answer with short codes and are audited without the value", async
   for (const [options, code] of [
     [{ refuse: "sign-in" }, "vault_token_rejected"],
     [{ down: true }, "vault_provider_unavailable"],
-    [{ names: ["a", "b"] }, "bitwarden_project_ambiguous"],
+    [
+      { names: ["a", "b"], refuse: "project" },
+      "bitwarden_project_create_rejected",
+    ],
     [{ refuse: "project" }, "bitwarden_project_create_rejected"],
     [{ refuse: "secret" }, "vault_write_refused"],
     [{ refuse: "secret", status: 500 }, "save_outcome_unknown"],

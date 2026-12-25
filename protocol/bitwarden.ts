@@ -296,11 +296,14 @@ async function listProjects(
   return projects.data;
 }
 
-/** The listed projects called `agentsecret`, oldest first. */
-async function ownProjects(
+/**
+ * Our own project among the listed ones: called `agentsecret`, the oldest this account may write,
+ * or the oldest if it may write none. The list says which (`write`).
+ */
+async function ownProject(
   session: BitwardenSession,
   listed: any[],
-): Promise<any[]> {
+): Promise<any> {
   const named = [];
   for (const project of listed)
     try {
@@ -313,37 +316,25 @@ async function ownProjects(
       /* a name we cannot read is not ours */
     }
   const age = (project: any) => Date.parse(project.creationDate) || 0;
-  return named.sort(
+  named.sort(
     (a, b) => age(a) - age(b) || String(a.id).localeCompare(String(b.id)),
   );
+  return named.find((project) => project.write !== false) ?? named[0];
 }
 
 /**
- * The project new secrets go to. None visible: create one called `agentsecret`
- * (`POST /organizations/{id}/projects` with the encrypted name, as in bitwarden/server's
- * ProjectsController). One: that one, unchanged. Several: the oldest one called `agentsecret`;
- * with none of that name, refuse to guess. It never deletes a project.
+ * `POST /organizations/{id}/projects` with the encrypted name, as in bitwarden/server's
+ * ProjectsController. It never deletes a project.
  */
-export async function chooseProject(
+async function createProject(
   transport: Transport,
   session: BitwardenSession,
 ): Promise<Project> {
-  const listed = await listProjects(transport, session);
-  if (listed.length === 1) return usable(session, listed[0]);
-  if (listed.length) {
-    const named = await ownProjects(session, listed);
-    if (!named.length) throw new HttpError(409, "bitwarden_project_ambiguous");
-    return usable(session, named[0]);
-  }
-  const headers = {
-    ...bearer(session),
-    "Content-Type": "application/json",
-  };
   let created: Record<string, any>;
   try {
     created = await providerJson(transport, projectsUrl(session), {
       method: "POST",
-      headers,
+      headers: { ...bearer(session), "Content-Type": "application/json" },
       body: JSON.stringify({
         name: await encryptBitwarden(PROJECT_NAME, session.organizationKey),
       }),
@@ -354,13 +345,37 @@ export async function chooseProject(
     throw error;
   }
   const mine = usable(session, created);
-  // Another call may have created one at the same moment. All of them use the oldest; the other
+  // Another call may have created one at the same moment. All of them use the same one; the other
   // stays, because deleting it could destroy a key that someone has just saved in it.
-  const oldest = await listProjects(transport, session).then(
-    async (now) => (await ownProjects(session, now))[0],
+  const agreed = await listProjects(transport, session).then(
+    (now) => ownProject(session, now),
     () => undefined,
   );
-  return oldest ? usable(session, oldest) : mine;
+  return agreed ? usable(session, agreed) : mine;
+}
+
+/** When a connection is saved: create a project only for an account that sees none. */
+export async function ensureProject(
+  transport: Transport,
+  session: BitwardenSession,
+): Promise<void> {
+  if (!(await listProjects(transport, session)).length)
+    await createProject(transport, session);
+}
+
+/**
+ * The project a new secret goes to. Exactly one visible: that one. Otherwise our own, which is
+ * created if no visible project is called `agentsecret`: making it is not guessing among the
+ * others.
+ */
+export async function chooseProject(
+  transport: Transport,
+  session: BitwardenSession,
+): Promise<Project> {
+  const listed = await listProjects(transport, session);
+  if (listed.length === 1) return usable(session, listed[0]);
+  const own = await ownProject(session, listed);
+  return own ? usable(session, own) : createProject(transport, session);
 }
 
 /**

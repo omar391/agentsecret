@@ -39,7 +39,7 @@ test("connecting changes nothing when there is a project, read-only or not", asy
   }
 });
 
-test("new secrets go to the only project, or the only one called agentsecret", async (t) => {
+test("new secrets go to the only project, otherwise to the one called agentsecret", async (t) => {
   for (const [names, chosen] of [
     [["ci"], 0],
     [["ci", "agentsecret"], 1],
@@ -51,12 +51,52 @@ test("new secrets go to the only project, or the only one called agentsecret", a
     assert.equal(saved.verified, true);
     assert.deepEqual(bws.secrets[0].projectIds, [bws.projects[chosen].id]);
   }
+});
+
+test("several projects without that name: connecting leaves them, the first write makes our own", async (t) => {
   const bws = use(t, { names: ["ci", "web"] });
-  await assert.rejects(
-    unit.createBitwardenSecret(config, "title", "value-1"),
-    refused("bitwarden_project_ambiguous", 409),
-  );
+  await unit.prepareBitwardenProject(config);
   assert.deepEqual(writes(bws), []);
+  await unit.createBitwardenSecret(config, "title", "value-1");
+  await unit.createBitwardenSecret(config, "other", "value-2");
+  assert.deepEqual(bws.names(), ["ci", "web", "agentsecret"]);
+  const own = bws.projects[2].id;
+  assert.deepEqual(
+    bws.secrets.map((secret) => secret.projectIds),
+    [[own], [own]],
+  );
+});
+
+test("a project whose name cannot be read is left alone", async (t) => {
+  const bws = use(t, { names: ["ci", "web", "agentsecret"] });
+  bws.projects[0].name = "2.not|a|name";
+  delete bws.projects[1].name;
+  await unit.createBitwardenSecret(config, "title", "value-1");
+  assert.deepEqual(bws.secrets[0].projectIds, [bws.projects[2].id]);
+});
+
+test("a writable agentsecret project is preferred to an older read-only one", async (t) => {
+  const bws = use(t, { names: ["agentsecret", "agentsecret", "agentsecret"] });
+  bws.projects[0].write = false;
+  await unit.createBitwardenSecret(config, "title", "value-1");
+  assert.deepEqual(bws.secrets[0].projectIds, [bws.projects[1].id]);
+});
+
+test("two first writes at the same moment agree on one project and delete nothing", async (t) => {
+  const bws = use(t, { names: ["ci", "web"], raceFirstLists: true });
+  await Promise.all([
+    unit.createBitwardenSecret(config, "one", "value-1"),
+    unit.createBitwardenSecret(config, "two", "value-2"),
+  ]);
+  assert.equal(
+    bws.requests.some((request) => request.url.includes("delete")),
+    false,
+  );
+  const oldest = bws.projects[2].id;
+  assert.deepEqual(
+    bws.secrets.map((secret) => secret.projectIds),
+    [[oldest], [oldest]],
+  );
 });
 
 test("projects of the same age are told apart by ID", async (t) => {

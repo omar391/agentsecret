@@ -114,7 +114,8 @@ export function fakeBitwarden({
     if (pathname.endsWith(`/organizations/${org}/secrets`)) {
       if (refuse === "secret") return no();
       const input = JSON.parse(body);
-      const secret = { id: secretId, organizationId: org, ...input };
+      const id = state.secrets.length ? randomUUID() : secretId;
+      const secret = { id, organizationId: org, ...input };
       state.secrets.push({
         ...secret,
         plain: {
