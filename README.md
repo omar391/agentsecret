@@ -121,6 +121,11 @@ The supported modes are Bitwarden Secrets Manager, Bitwarden Password Manager,
 vary by mode and are reported per alias; unsupported operations fail closed
 rather than silently degrading. 1Password Connect is deferred.
 
+A Bitwarden Secrets Manager connection needs only a machine-account access token.
+When it sees no project, AgentSecret creates one named `agentsecret`; the account
+can then write to it. With one project, that one is used unchanged, so a
+read-only account stays read-only.
+
 ## CLI and MCP
 
 The MIT-licensed standalone CLI (`bin/agentsecret.js`, built to
@@ -130,7 +135,8 @@ over HTTP with DPoP. A ready-to-use agent skill ships in
 
 On Macs with Apple silicon, `agentsecret daemon` runs a separate local service that
 adds AI keys to requests under grants approved with Touch ID, so programs never
-hold the key. See [docs/mac-daemon.md](docs/mac-daemon.md).
+hold the key. `daemon setup` installs it and `daemon add` stores a new key. See
+[docs/mac-daemon.md](docs/mac-daemon.md).
 
 ## Rust supervisor
 

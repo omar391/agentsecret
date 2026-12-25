@@ -8,12 +8,9 @@ If any step shows something else than described, go to [If a step fails](#if-a-s
 
 **The files.** `/Users/Shared/agentsecret` must hold four files: `cli.mjs`, `accept-mac-daemon.mjs`, `node` and `bws`. [Collecting the files](#collecting-the-files) says how to put them there.
 
-**In Bitwarden Secrets Manager** (the web page):
+**In Bitwarden Secrets Manager** (the web page): create a machine account, give it **no** project, and create an access token for it. Bitwarden shows the token once. Keep that page open until step 9.
 
-1. Create a project named `mac-trial`.
-2. Create a secret in it named `FIRST_KEY` with the value `invented-value-not-a-key`.
-3. Note the secret's ID, the long one with dashes shown with the secret in the list. It is `SECRET_ID` below.
-4. Create a machine account, give it "Can read" on `mac-trial` and on nothing else, and create an access token for it. Bitwarden shows the token once. Keep that page open until step 9.
+The daemon creates a project named `agentsecret` at step 17, and this account can write to it. To keep the account read-only instead, see [Which account](mac-daemon.md#which-account) and use `daemon grant`.
 
 **At OpenAI:** create a project with a hard spending limit you can afford to lose, and a key in it. Do not put the key anywhere yet.
 
@@ -60,6 +57,8 @@ Two windows are used. The **clean window** is for everything with your password.
    ```
 
    You should see the hash of the reviewed program. For a release, read that hash on your phone, as [Which hash to trust](mac-daemon.md#install) describes. For a local build, use the hash the review names; it has no independent source, so use this build only with the low-value key.
+
+`agentsecret daemon setup` does steps 6 to 9 in one command. It is weaker, as [`daemon setup`](mac-daemon.md#one-command-daemon-setup) says, so this first use keeps the printed command.
 
 6. **Print the install command.** In the normal window:
 
@@ -114,15 +113,15 @@ Two windows are used. The **clean window** is for everything with your password.
 
     You should see a last line that says all checks passed.
 
-17. **Ask for a grant.** In the normal window, with the ID you noted in place of `SECRET_ID`:
+17. **Add the invented value.** In the normal window:
 
     ```sh
-    node /Users/Shared/agentsecret/cli.mjs daemon grant --name first --provider openai --secret SECRET_ID --per-day 5 --days 1
+    node /Users/Shared/agentsecret/cli.mjs daemon add --name first --provider openai --per-day 5 --days 1
     ```
 
-    You should see the text of the grant and an address. The command then waits.
+    At `Secret value (hidden):` type `invented-value-not-a-key` and press Return. Nothing appears. You should then see `Stored in Bitwarden as secret` with an ID, the text of the grant and an address. The command then waits.
 
-18. **Approve it.** Open that address and check that it is on the same `.localhost:47640` name as before. Read every line: `"FIRST_KEY"`, `https://api.openai.com`, `Daily limit: 5 calls`, and tomorrow's date. Click "Approve with Touch ID". You should see "Approved." on the page and in the normal window.
+18. **Approve it.** Open that address and check that it is on the same `.localhost:47640` name as before. Read every line: `"first"`, `https://api.openai.com`, `Daily limit: 5 calls`, and tomorrow's date. Click "Approve with Touch ID". You should see "Approved." on the page and in the normal window.
 
 19. **Make one call with the invented value.** In the normal window:
 
@@ -141,9 +140,9 @@ Two windows are used. The **clean window** is for everything with your password.
     node /Users/Shared/agentsecret/cli.mjs daemon audit
     ```
 
-    You should see `grant_requested`, `grant_approved` and `ai_call` with status 401 for `first`, and no key. Refusals from the checks in steps 14 and 16 are there too.
+    You should see `secret_added`, `grant_requested`, `grant_approved` and `ai_call` with status 401 for `first`, and no key. Refusals from the checks in steps 14 and 16 are there too.
 
-21. **Put the low-value key in.** In Bitwarden, change the value of `FIRST_KEY` to the OpenAI key. Do not create a new secret: the grant is for this ID. Then clear the clipboard as in step 10.
+21. **Put the low-value key in.** In Bitwarden, in the project `agentsecret`, change the value of the secret `first` to the OpenAI key. Do not create a new secret: the grant is for this ID. Then clear the clipboard as in step 10.
 
 22. **Wait 10 minutes.** The daemon reads a changed value only then.
 

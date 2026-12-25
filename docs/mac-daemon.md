@@ -1,6 +1,6 @@
 # The Mac daemon
 
-A small background service that lets programs on your Mac use AI keys without ever holding them. It runs as its own hidden user, `_agentsecret`. It reads keys from Bitwarden Secrets Manager, adds them to requests itself, and allows only what you approved with Touch ID.
+A small background service that lets programs on your Mac use AI keys without ever holding them. It runs as its own hidden user, `_agentsecret`. It keeps keys in Bitwarden Secrets Manager, adds them to requests itself, and allows only what you approved with Touch ID.
 
 It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 
@@ -10,11 +10,17 @@ It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 - **AI proxy.** Programs use `http://127.0.0.1:47641` as the base URL and a local token as the API key. Replies stream through as they arrive.
 - **The page's address** is a random name such as `http://3f…c1.localhost:47640`. Root picks it at install, so no program can prepare that address beforehand by leaving a script or cache in your browser. If the ports were ever free, or an update has to free them, the update gives the page a new address and you create a new passkey. If launchd could not get a port at a start, the daemon stays down until you run `daemon update`.
 - **Ports.** launchd owns both ports and the control socket and keeps them open while the daemon restarts.
+- **Bitwarden.** Keys are read through the official `bws` program. The one write, `daemon add`, goes over HTTPS from the daemon's own code, because `bws` takes a value only as an argument, which every local account can see.
 - **Who can write what.** Programs, settings, the passkey and the Bitwarden token belong to root. The daemon can read them but not change them.
 
 ## Install
 
-For the first time, follow the short list in [mac-daemon-acceptance.md](mac-daemon-acceptance.md).
+For the first time, follow the short list in [mac-daemon-acceptance.md](mac-daemon-acceptance.md). In short: make a Bitwarden machine account and its access token, then
+
+```sh
+agentsecret daemon setup --files /Users/Shared/agentsecret
+agentsecret daemon add --name openai-main --provider openai --per-day 500 --days 30
+```
 
 **Which hash to trust.** The admin command holds the SHA-256 of `cli.mjs`, so that hash must come from somewhere your agents cannot change. The release page is not such a place: an agent that uses your GitHub login could replace both the file and the hash shown there.
 
@@ -31,8 +37,22 @@ You need three files in one folder, here `/Users/Shared/agentsecret`:
 
 You also need:
 
-- **A Secrets Manager machine account** that can read one project and nothing else.
+- **A Secrets Manager machine account and one access token.** Give it no project: `daemon add` creates one named `agentsecret`, and the account can then write to it. See [Which account](#which-account) for the stricter way.
 - **A provider key made only for this Mac, with a hard spending limit set at the provider.** This is required: the daemon's daily limit counts calls, not money.
+
+### One command: `daemon setup`
+
+`agentsecret daemon setup --files /Users/Shared/agentsecret` checks the three files, shows the summary, and runs the admin command below itself. It runs `/usr/bin/sudo -k` with your terminal, so sudo asks for your password and the root process asks for the token, without echo. Then come the passkey steps 5 and 6 below. `--owner` defaults to your account; `--bws-server` is as below. It refuses without a terminal, and on a Mac where the daemon is already installed.
+
+**It is weaker than the printed command in a clean window:**
+
+- The program that starts sudo is your own `agentsecret`, which any program running as you can change. A changed one can run a different command as root, or show a false prompt. You cannot compare a command before you type your password.
+- It runs in your daily terminal. A program there may read your password and the token.
+- It takes the hashes from the files in the folder. Compare the `cli.mjs` hash in the summary with the one you trust, before you type your password.
+
+Use it for a low-value key. For anything more, use the steps below.
+
+### The printed command
 
 Run the admin command from a separate admin account if you have one. Programs in your daily account cannot see or change that account's terminal. If you use your daily account, stop your agents first.
 
@@ -85,6 +105,16 @@ The daemon calls two system functions through Node's experimental `node:ffi`, so
 
 ## Use
 
+Add a new key with one command:
+
+```sh
+agentsecret daemon add --name openai-main --provider openai --per-day 500 --days 30
+```
+
+It asks for the key without showing it, stores it in Bitwarden as a secret called `openai-main`, and opens the usual request to approve with Touch ID. If you do not approve in time, the secret stays in Bitwarden and the command prints the `daemon grant` line that asks again. The daemon can only create: it cannot show, change or delete a secret, and it takes three new keys a minute.
+
+For a key that is already in Bitwarden:
+
 ```sh
 agentsecret daemon grant --name openai-main --provider openai --secret <secret ID> --per-day 500 --days 30
 export OPENAI_BASE_URL=http://127.0.0.1:47641/v1
@@ -99,6 +129,12 @@ The daemon rereads a key every 10 minutes. If that fails, it keeps the key it ha
 
 Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value. It can also use up the ten requests a minute, so that your own request has to wait. The audit log shows requests that got as far as a page to approve.
 
+## Which account
+
+- **No project (shortest).** `daemon add` creates the project `agentsecret`. The machine account that made it can also write to it, so whoever gets the token can add and change keys, not only read them.
+- **Read only (stricter).** Create a project yourself, give the machine account "Can read" on it and on nothing else, add keys in Bitwarden, and use `daemon grant`. `daemon add` then refuses.
+- **One project with "Can read, write"** works with `daemon add` too. With several projects, `daemon add` uses the one named `agentsecret`, and refuses if there is none or more than one.
+
 ## What it does not stop
 
 - **Any program running as you can use what you granted**, up to the daily limit. macOS cannot tell your programs apart. They cannot take the key, widen a grant or add a passkey.
@@ -107,7 +143,8 @@ Any program running as you can ask for a grant, and so can learn the name of a s
 - **An address other than the printed one.** An old or false page, for example at plain `localhost:47640`, can show anything. It cannot approve a grant, but it could show a false code during the install.
 - **Time without the service.** In safe mode, or when an administrator has switched the service off, launchd may not hold the ports, and the daemon cannot notice that afterwards. Uninstall and install again before you approve anything.
 - **The passkey is not proven to be a Touch ID key.** Browsers do not vouch for that. The code you type proves only that it is the key made on the page you saw.
-- **Anything with admin rights** gets everything the daemon holds.
+- **Any program running as you can ask `daemon add`** to store a value of its own, and to create the `agentsecret` project if there is none. It cannot use the key without your Touch ID, so read the name and ID before you approve.
+- **Anything with admin rights** gets everything the daemon holds, including the token's right to write.
 - **FileVault is not required.** Without it, someone who takes the Mac can read the Bitwarden token from the disk. Limit the machine account to one project, and revoke its token if the Mac is lost.
 - **Prompts and replies** pass through the daemon but are never logged. The log holds the time, grant name, result and duration.
 - **What the provider stores.** Some calls let the provider keep prompts, files or replies. A granted program can use those options, and the daemon does not check request bodies.
