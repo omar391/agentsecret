@@ -177,6 +177,6 @@ test("an outage or a refused project does not stop the connection; the first wri
   use(t, { refuse: "project" });
   await assert.rejects(
     unit.createBitwardenSecret(config, "title", "value-1"),
-    refused("bitwarden_project_create_rejected", 502),
+    refused("bitwarden_project_create_rejected", 409),
   );
 });

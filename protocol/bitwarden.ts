@@ -341,7 +341,7 @@ async function createProject(
     });
   } catch (error) {
     if (refusedByBitwarden(error))
-      throw new HttpError(502, "bitwarden_project_create_rejected");
+      throw new HttpError(409, "bitwarden_project_create_rejected");
     throw error;
   }
   const mine = usable(session, created);
