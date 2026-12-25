@@ -1,6 +1,6 @@
 {
   "name": "agentsecret",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Policy-bound secret broker for agents, with DPoP and durable authorization",
   "main": "./dist/cli.mjs",
   "scripts": {
