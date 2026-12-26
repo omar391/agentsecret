@@ -25,17 +25,15 @@ export const MAX_SECRET_BYTES = 8192;
 
 export class SecretInputError extends Error {}
 
-function decodeValue(bytes: Buffer, exact = false): string {
+function decodeValue(bytes: Buffer): string {
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: exact }).decode(
-      bytes,
-    );
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     throw new SecretInputError("Secret input is not valid UTF-8.");
   }
   // One trailing newline is how `printf '%s\n'` and most tools end a value.
-  if (!exact) text = text.replace(/\r?\n$/, "");
+  text = text.replace(/\r?\n$/, "");
   if (!text) throw new SecretInputError("Secret input is empty.");
   if (Buffer.byteLength(text, "utf8") > MAX_SECRET_BYTES)
     throw new SecretInputError(
@@ -86,7 +84,6 @@ export function readSecretFd(fd: number): string {
 /** Read a whole value from a piped (non-terminal) stdin. */
 export async function readSecretPipe(
   input: NodeJS.ReadableStream & { isTTY?: boolean },
-  { exact = false } = {}, // A replacement must preserve even a BOM or final newline.
 ): Promise<string> {
   if (input.isTTY)
     throw new SecretInputError(
@@ -103,7 +100,7 @@ export async function readSecretPipe(
       );
     chunks.push(bytes);
   }
-  return decodeValue(Buffer.concat(chunks), exact);
+  return decodeValue(Buffer.concat(chunks));
 }
 
 export class OutFileError extends Error {}

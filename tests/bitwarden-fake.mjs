@@ -45,7 +45,6 @@ export function decrypt(value, key) {
  */
 export function fakeBitwarden({
   names = [],
-  history = true,
   write = true,
   refuse,
   status = 400,
@@ -68,7 +67,7 @@ export function fakeBitwarden({
   });
   const revision = () => new Date(++clock).toISOString();
   function store(id, input) {
-    const secret = { id, organizationId: org, write, versions: [] };
+    const secret = { id, organizationId: org, write };
     replace(secret, input);
     state.secrets.push(secret);
     return secret;
@@ -86,10 +85,6 @@ export function fakeBitwarden({
         note: decrypt(input.note, key),
       },
     });
-    if (history) {
-      secret.versions.push({ secretId: secret.id, value: secret.value });
-      if (secret.versions.length > 10) secret.versions.shift();
-    }
   }
   const state = {
     projects: names.map(project),
@@ -153,22 +148,12 @@ export function fakeBitwarden({
       store(id, input);
       return Response.json({ id, organizationId: org, ...input });
     }
-    const found = state.secrets.find(
-      (item) =>
-        pathname.endsWith("/secrets/" + item.id) ||
-        pathname.endsWith("/secrets/" + item.id + "/versions"),
+    const found = state.secrets.find((item) =>
+      pathname.endsWith("/secrets/" + item.id),
     );
-    if (found && pathname.endsWith("/versions"))
-      return history
-        ? Response.json({ data: found.versions })
-        : new Response(null, { status: 404 });
-    if (found && method === "PUT") {
-      if (!found.write) return new Response(null, { status: 404 });
-      if (refuse === "update") return no();
-      replace(found, JSON.parse(body));
-    }
+    if (found && method !== "GET") return no();
     if (found && !losesReadBack) {
-      const { plain, versions, projectIds, ...secret } = found;
+      const { plain, projectIds, ...secret } = found;
       return Response.json({
         ...secret,
         projects: projectIds.map((id) => ({ id })),

@@ -204,13 +204,6 @@ In the normal window. Start in an empty folder.
 
 None of these is needed for the first low-value key. `CHECK` means `node /Users/Shared/agentsecret/accept-mac-daemon.mjs` in the normal window, and should end with all checks passed. `UPDATE` and `UNINSTALL` mean the commands under those headings in [mac-daemon.md](mac-daemon.md), in the clean window. Fill in the hash of the `cli.mjs` that is in the folder. `sudo` commands belong in the clean window.
 
-### Replace a synthetic secret with Touch ID
-
-1. In Bitwarden, create a disposable secret with value `practice-old` and a note in one writable project. Check whether the web vault lists that value in history on your cloud account.
-2. Run `agentsecret daemon grant-update --name practice --secret <id> --per-day 3 --days 1`. Check the ID, daily limit, substitution warning and history line. Approve once with Touch ID.
-3. Run `printf %s practice-new | agentsecret daemon update-secret --name practice`. Expect `updated` to be true. Compare `previousKept` with the history you saw. Verify the new value, unchanged name, note and project, and whether history now includes both values. Record whether cloud history was available.
-4. Change the value in the web vault. Repeat step 3 and expect `secret_changed_elsewhere`. Verify the web edit remains. Run `agentsecret daemon revoke --name practice`.
-
 ### Update with the ports kept
 
 **When:** at your first update.

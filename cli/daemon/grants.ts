@@ -40,19 +40,6 @@ export interface Grant {
 
 type Proposal = Omit<Grant, "approval" | "revoked"> & { askedAt: number };
 
-/** Bind the unseen revision as well as the exact displayed text. Keep old challenges unchanged. */
-export function grantChallenge(
-  grant: Pick<Grant, "id" | "kind" | "fields" | "text">,
-  text = grant.text,
-): string {
-  if (grant.kind === "update") {
-    if (typeof grant.fields.revision !== "string")
-      throw new Error("fields_invalid");
-    return challengeFor(grant.id, text + "\0" + grant.fields.revision);
-  }
-  return challengeFor(grant.id, text);
-}
-
 const REQUEST_LIFETIME_MS = 5 * 60_000;
 const MAX_PROPOSALS = 8;
 const DAY_MS = 86_400_000;
@@ -118,7 +105,7 @@ export class GrantBook {
       if (grant.text !== this.#text(grant)) return false;
       verifyAssertion(grant.approval, {
         origin: this.options.origin,
-        challenge: grantChallenge(grant),
+        challenge: challengeFor(grant.id, grant.text),
         passkey,
       });
       this.#checked.set(grant, passkey);
@@ -209,7 +196,7 @@ export class GrantBook {
     if (!passkey) throw new Error("no_passkey");
     verifyAssertion(input, {
       origin: this.options.origin,
-      challenge: grantChallenge(proposal, String(input.text)),
+      challenge: challengeFor(id, String(input.text)),
       passkey,
     });
     if (input.text !== proposal.text)

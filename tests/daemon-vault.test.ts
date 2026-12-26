@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { VaultApi, openValue } from "../cli/daemon/vault-api";
-import { inHistory, updateSecret, type Transport } from "../protocol/bitwarden";
+import type { Transport } from "../protocol/bitwarden";
 // @ts-expect-error plain JavaScript fixture
 import { ACCESS_TOKEN, fakeBitwarden } from "./bitwarden-fake.mjs";
 import { rig, SECRET_ID, KEY } from "./daemon-helpers";
@@ -24,42 +24,16 @@ async function setup(t: TestContext) {
   return { r, fake, record, options, api: new VaultApi(options) };
 }
 
-test("details are fresh and PUT preserves the ciphertext and the project", async (t) => {
+test("details are fresh and preserve exact values", async (t) => {
   const { fake, record, api } = await setup(t);
-  const { key, note, projectIds, revisionDate } = record;
+  const first = await api.readDetails(SECRET_ID);
+  assert.equal(first.name, "title");
+  assert.equal(first.value, "old value");
   const next = "\ufeff two lines\n世界 ";
-  await api.readDetails(SECRET_ID, async (secret, session, transport) => {
-    assert.equal(secret.name, "title");
-    assert.equal(secret.value, "old value");
-    assert.equal(await inHistory(transport, session, secret), true);
-    assert.equal(secret.write, true);
-    await updateSecret(transport, session, secret, next, () =>
-      api.reserveRead(),
-    );
-  });
-  await api.readDetails(SECRET_ID, async (secret) => {
-    assert.equal(secret.value, next);
-    assert.deepEqual(
-      [secret.key, secret.note, secret.projectIds],
-      [key, note, projectIds],
-    );
-    assert.notEqual(secret.revisionDate, revisionDate);
-  });
-  const put = fake.requests.find(
-    (request: { method: string }) => request.method === "PUT",
-  );
-  assert.equal(put.url, "https://test.example/api/secrets/" + SECRET_ID);
-  const body = JSON.parse(put.body);
-  assert.deepEqual(body, {
-    key,
-    note,
-    value: record.value,
-    projectIds,
-    valueChanged: true,
-  });
-  delete body.projectIds;
-  await fake.fetch(put.url, { method: "PUT", body: JSON.stringify(body) });
-  assert.deepEqual(record.projectIds, []);
+  fake.edit(record, next);
+  const second = await api.readDetails(SECRET_ID);
+  assert.equal(second.value, next);
+  assert.notEqual(second.revisionDate, first.revisionDate);
 });
 
 test("attack: details reject a different secret or organization, block redirects and bound failed reads", async (t) => {
@@ -75,7 +49,7 @@ test("attack: details reject a different secret or organization, block redirects
       return Response.json({ ...(await response.json()), [wrong]: "other" });
     },
   });
-  const read = () => api.readDetails(SECRET_ID, async (secret) => secret.name);
+  const read = () => api.readDetails(SECRET_ID);
   const first = read();
   await assert.rejects(read(), /vault_busy/);
   await assert.rejects(first, /vault_reply_invalid/);
@@ -85,13 +59,10 @@ test("attack: details reject a different secret or organization, block redirects
   wrong = "";
   await assert.rejects(read(), /too_many_requests/);
   r.clock.value += 60_000;
-  assert.equal(await read(), "title");
+  assert.equal((await read()).name, "title");
   const insecure = new VaultApi({ ...options, server: "http://example.com" });
   const before = fake.requests.length;
-  await assert.rejects(
-    insecure.readDetails(SECRET_ID, async () => {}),
-    /vault_unavailable/,
-  );
+  await assert.rejects(insecure.readDetails(SECRET_ID), /vault_unavailable/);
   assert.equal(fake.requests.length, before);
 });
 

@@ -66,27 +66,18 @@ export class VaultApi {
     });
   }
 
-  reserveRead(): void {
+  #reserveRead(): void {
     const now = this.options.tick();
     this.#reads = this.#reads.filter((at) => now - at < 60_000);
     if (this.#reads.length >= 10) throw new Error("too_many_requests");
     this.#reads.push(now);
   }
 
-  /** Keep this slot through the caller's history check and any write and read-back. */
-  async readDetails<T>(
-    id: string,
-    use: (
-      secret: SecretDetails,
-      session: BitwardenSession,
-      transport: Transport,
-    ) => Promise<T>,
-  ): Promise<T> {
+  async readDetails(id: string): Promise<SecretDetails> {
     if (this.#busy) throw new Error("vault_busy");
-    this.reserveRead();
+    this.#reserveRead();
     this.#busy = true;
     try {
-      // Leave time under the socket timeout for an independent read-back.
       const transport = this.transport(35_000);
       let session: BitwardenSession;
       let secret: SecretDetails;
@@ -103,7 +94,7 @@ export class VaultApi {
           throw new Error("vault_reply_invalid");
         throw new Error("vault_unavailable");
       }
-      return await use(secret, session, transport);
+      return secret;
     } finally {
       this.#busy = false;
     }

@@ -437,12 +437,7 @@ export interface SecretDetails {
   id: string;
   name: string;
   value: string;
-  /** Original ciphertext, returned unchanged in a replacement. */
-  key: string;
-  note: string;
-  projectIds: string[];
   revisionDate: string;
-  write: boolean;
 }
 
 export async function readSecretDetails(
@@ -453,9 +448,6 @@ export async function readSecretDetails(
   const secret = await secretRecord(transport, session, id);
   if (
     typeof secret.key !== "string" ||
-    typeof secret.note !== "string" ||
-    !Array.isArray(secret.projects) ||
-    typeof secret.write !== "boolean" ||
     typeof secret.revisionDate !== "string" ||
     !Number.isFinite(Date.parse(secret.revisionDate))
   )
@@ -464,66 +456,6 @@ export async function readSecretDetails(
     id,
     name: await decryptBitwarden(secret.key, session.organizationKey),
     value: await decryptBitwarden(secret.value, session.organizationKey, true),
-    key: secret.key,
-    note: secret.note,
-    projectIds: secret.projects.map(
-      (project: unknown) => usable(session, project).id,
-    ),
     revisionDate: secret.revisionDate,
-    write: secret.write,
   };
-}
-
-/** History is optional. A version records the value written at that time. */
-export async function inHistory(
-  transport: Transport,
-  session: BitwardenSession,
-  secret: SecretDetails,
-): Promise<boolean> {
-  try {
-    const versions = await providerJson(
-      transport,
-      session.apiUrl + "/secrets/" + secret.id + "/versions",
-      { headers: bearer(session) },
-    );
-    if (!Array.isArray(versions.data)) return false;
-    for (const version of versions.data)
-      if (
-        version.secretId === secret.id &&
-        (await decryptBitwarden(
-          version.value,
-          session.organizationKey,
-          true,
-        )) === secret.value
-      )
-        return true;
-  } catch {
-    // Missing, disabled or unreadable history cannot promise recovery.
-  }
-  return false;
-}
-
-/** PUT replaces the whole record. The caller must verify the result with a fresh read. */
-export async function updateSecret(
-  transport: Transport,
-  session: BitwardenSession,
-  secret: SecretDetails,
-  value: string,
-  beforeSend: () => void,
-): Promise<void> {
-  if (secret.projectIds.length !== 1)
-    throw new HttpError(502, "vault_reply_invalid");
-  const body = JSON.stringify({
-    key: secret.key,
-    value: await encryptBitwarden(value, session.organizationKey),
-    note: secret.note,
-    projectIds: secret.projectIds,
-    valueChanged: true,
-  });
-  beforeSend();
-  await providerJson(transport, session.apiUrl + "/secrets/" + secret.id, {
-    method: "PUT",
-    headers: { ...bearer(session), "Content-Type": "application/json" },
-    body,
-  });
 }
