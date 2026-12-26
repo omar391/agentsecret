@@ -228,6 +228,16 @@ test("failures answer with short codes and are audited without the value", async
       const audit = JSON.stringify(
         await w.r.daemon.command({ command: "audit" }),
       );
+      if ("losesReadBack" in options)
+        assert.equal(
+          JSON.parse(
+            readFileSync(
+              join(w.r.options.stateDir, "secret-classes.json"),
+              "utf8",
+            ),
+          )[SECRET_ID],
+          "proxy",
+        );
       assert.ok(audit.includes(code), code);
       assert.equal(audit.includes(VALUE), false);
     } finally {

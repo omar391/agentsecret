@@ -45,6 +45,7 @@ export function decrypt(value, key) {
  */
 export function fakeBitwarden({
   names = [],
+  history = true,
   write = true,
   refuse,
   status = 400,
@@ -65,8 +66,40 @@ export function fakeBitwarden({
     read: true,
     write,
   });
+  const revision = () => new Date(++clock).toISOString();
+  function store(id, input) {
+    const secret = { id, organizationId: org, write, versions: [] };
+    replace(secret, input);
+    state.secrets.push(secret);
+    return secret;
+  }
+  function replace(secret, input) {
+    Object.assign(secret, {
+      key: input.key,
+      value: input.value,
+      note: input.note,
+      projectIds: input.projectIds ?? [],
+      revisionDate: revision(),
+      plain: {
+        key: decrypt(input.key, key),
+        value: decrypt(input.value, key),
+        note: decrypt(input.note, key),
+      },
+    });
+    if (history)
+      secret.versions.push({ secretId: secret.id, value: secret.value });
+  }
   const state = {
     projects: names.map(project),
+    seed: (name, value, note = "") =>
+      store(secretId, {
+        key: encrypt(name, key),
+        value: encrypt(value, key),
+        note: encrypt(note, key),
+        projectIds: state.projects.slice(0, 1).map((p) => p.id),
+      }),
+    edit: (secret, value) =>
+      replace(secret, { ...secret, value: encrypt(value, key) }),
     secrets: [],
     requests: [],
     names: () => state.projects.map((item) => decrypt(item.name, key)),
@@ -115,25 +148,30 @@ export function fakeBitwarden({
       if (refuse === "secret") return no();
       const input = JSON.parse(body);
       const id = state.secrets.length ? randomUUID() : secretId;
-      const secret = { id, organizationId: org, ...input };
-      state.secrets.push({
-        ...secret,
-        plain: {
-          key: decrypt(input.key, key),
-          value: decrypt(input.value, key),
-        },
-      });
-      return Response.json(secret);
+      store(id, input);
+      return Response.json({ id, organizationId: org, ...input });
     }
-    const found = state.secrets.find((item) =>
-      pathname.endsWith(`/secrets/${item.id}`),
+    const found = state.secrets.find(
+      (item) =>
+        pathname.endsWith("/secrets/" + item.id) ||
+        pathname.endsWith("/secrets/" + item.id + "/versions"),
     );
-    if (found && !losesReadBack)
+    if (found && pathname.endsWith("/versions"))
+      return history
+        ? Response.json({ data: found.versions })
+        : new Response(null, { status: 404 });
+    if (found && method === "PUT") {
+      if (!found.write) return new Response(null, { status: 404 });
+      if (refuse === "update") return no();
+      replace(found, JSON.parse(body));
+    }
+    if (found && !losesReadBack) {
+      const { plain, versions, projectIds, ...secret } = found;
       return Response.json({
-        id: found.id,
-        organizationId: org,
-        value: found.value,
+        ...secret,
+        projects: projectIds.map((id) => ({ id })),
       });
+    }
     return new Response("not found", { status: 404 });
   };
   return state;

@@ -26,6 +26,7 @@ import { AuditLog, Usage } from "./ledger";
 import { createPage } from "./page";
 import { aiKeyKind, PROVIDERS, type Provider } from "./providers";
 import { createProxy } from "./proxy";
+import { VaultApi } from "./vault-api";
 import { BwsVault, type Vault } from "./vault";
 
 export interface DaemonOptions {
@@ -63,7 +64,7 @@ export interface Daemon {
   vault: Vault;
 }
 
-const MAX_COMMAND_BYTES = 16 * 1024;
+const MAX_COMMAND_BYTES = 64 * 1024;
 
 export function createDaemon(options: DaemonOptions): Daemon {
   const { configDir, stateDir, clientDir, pagePort, proxyPort } = options;
@@ -74,13 +75,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const audit = new AuditLog(join(stateDir, "audit.jsonl"), now);
   const usage = new Usage(join(stateDir, "usage.json"), now);
   const classes = new SecretClasses(stateDir);
-  const vault = new BwsVault({
-    bws: options.bws,
+  const access = {
     tokenFile: join(configDir, "bws-token"),
-    home: stateDir,
     server: options.bwsServer,
-    now,
     tick: options.tick ?? (() => performance.now()),
+  };
+  const api = new VaultApi({ ...access, fetch: options.fetch ?? fetch });
+  const vault = new BwsVault({
+    ...access,
+    bws: options.bws,
+    home: stateDir,
+    now,
   });
 
   // Local tokens come from one private key and the grant's ID, so there is no token list to steal.
@@ -129,14 +134,12 @@ export function createDaemon(options: DaemonOptions): Daemon {
   };
 
   const addSecret = secretAdder({
-    tokenFile: join(configDir, "bws-token"),
-    server: options.bwsServer,
-    fetch: options.fetch ?? fetch,
+    api,
+    tick: access.tick,
     providers,
     classes,
     grants,
     audit,
-    tick: options.tick ?? (() => performance.now()),
   });
 
   const commands: Record<string, (input: Record<string, unknown>) => unknown> =
@@ -210,7 +213,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
     socket.setEncoding("utf8").on("data", async (chunk: string) => {
       if (answered) return;
       text += chunk;
-      if (text.length > MAX_COMMAND_BYTES) return void socket.destroy();
+      if (Buffer.byteLength(text) > MAX_COMMAND_BYTES)
+        return void socket.destroy();
       if (!text.includes("\n")) return;
       answered = true;
       clearTimeout(patience);

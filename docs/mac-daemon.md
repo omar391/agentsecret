@@ -10,7 +10,7 @@ It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 - **AI proxy.** Programs use `http://127.0.0.1:47641` as the base URL and a local token as the API key. Replies stream through as they arrive.
 - **The page's address** is a random name such as `http://3f…c1.localhost:47640`. Root picks it at install, so no program can prepare that address beforehand by leaving a script or cache in your browser. If the ports were ever free, or an update has to free them, the update gives the page a new address and you create a new passkey. If launchd could not get a port at a start, the daemon stays down until you run `daemon update`.
 - **Ports.** launchd owns both ports and the control socket and keeps them open while the daemon restarts.
-- **Bitwarden.** Keys are read through the official `bws` program. The one write, `daemon add`, goes over HTTPS from the daemon's own code, because `bws` takes a value only as an argument, which every local account can see.
+- **Bitwarden.** The proxy reads keys through the official `bws` program. The daemon uses HTTPS directly for `daemon add` and for reading full secret records. It refuses redirects. Writes go over HTTPS because `bws` takes a value only as an argument, which every local account can see.
 - **Who can write what.** Programs, settings, the passkey and the Bitwarden token belong to root. The daemon can read them but not change them.
 
 ## Install

@@ -239,7 +239,7 @@ test(
         /command_unknown/,
       );
       await assert.rejects(
-        callDaemon("status", { padding: "x".repeat(20_000) }, mine.control),
+        callDaemon("status", { padding: "界".repeat(22_000) }, mine.control),
       );
     } finally {
       await mine.close();

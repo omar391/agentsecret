@@ -57,6 +57,7 @@ export async function accessTokenKey(seed: Uint8Array): Promise<Uint8Array> {
 export async function decryptBitwarden(
   value: string,
   key: Uint8Array,
+  preserveBom = false,
 ): Promise<string> {
   try {
     if (key.length !== 64 || !value.startsWith("2.")) throw new Error();
@@ -93,7 +94,10 @@ export async function decryptBitwarden(
       false,
       ["decrypt"],
     );
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+    return new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: preserveBom,
+    }).decode(
       await crypto.subtle.decrypt(
         { name: "AES-CBC", iv: new Uint8Array(iv).buffer },
         encryptionKey,
@@ -206,19 +210,16 @@ export async function bitwardenSession(
     apiUrl: config.apiUrl || "https://api.bitwarden.com",
   };
 }
-export async function readSecret(
+async function secretRecord(
   transport: Transport,
   session: BitwardenSession,
   secretId: string,
-): Promise<string> {
+) {
   const secret = await providerJson(
     transport,
     session.apiUrl + "/secrets/" + secretId,
     {
-      headers: {
-        Authorization: "Bearer " + session.accessToken,
-        Accept: "application/json",
-      },
+      headers: bearer(session),
     },
   );
   if (
@@ -227,6 +228,15 @@ export async function readSecret(
     typeof secret.value !== "string"
   )
     throw new HttpError(502, "invalid_bitwarden_response");
+  return secret;
+}
+
+export async function readSecret(
+  transport: Transport,
+  session: BitwardenSession,
+  secretId: string,
+): Promise<string> {
+  const secret = await secretRecord(transport, session, secretId);
   return decryptBitwarden(secret.value, session.organizationKey);
 }
 /** Authenticated AES256-CBC/HMAC-SHA256 EncString type 2, the only form this adapter reads. */
@@ -389,6 +399,7 @@ export async function createSecret(
   projectId: string,
   title: string,
   value: string,
+  onCreated?: (id: string) => void,
 ): Promise<string> {
   const created = await providerJson(
     transport,
@@ -411,6 +422,7 @@ export async function createSecret(
     created.organizationId !== session.organization
   )
     throw new HttpError(502, "save_outcome_unknown");
+  onCreated?.(id.toLowerCase());
   let readBack: string;
   try {
     readBack = await readSecret(transport, session, id);
@@ -419,4 +431,99 @@ export async function createSecret(
   }
   if (readBack !== value) throw new HttpError(502, "save_outcome_unknown");
   return id.toLowerCase();
+}
+
+export interface SecretDetails {
+  id: string;
+  name: string;
+  value: string;
+  /** Original ciphertext, returned unchanged in a replacement. */
+  key: string;
+  note: string;
+  projectIds: string[];
+  revisionDate: string;
+  write: boolean;
+}
+
+export async function readSecretDetails(
+  transport: Transport,
+  session: BitwardenSession,
+  id: string,
+): Promise<SecretDetails> {
+  const secret = await secretRecord(transport, session, id);
+  if (
+    typeof secret.key !== "string" ||
+    typeof secret.note !== "string" ||
+    !Array.isArray(secret.projects) ||
+    typeof secret.write !== "boolean" ||
+    typeof secret.revisionDate !== "string" ||
+    !Number.isFinite(Date.parse(secret.revisionDate))
+  )
+    throw new HttpError(502, "invalid_bitwarden_response");
+  return {
+    id,
+    name: await decryptBitwarden(secret.key, session.organizationKey),
+    value: await decryptBitwarden(secret.value, session.organizationKey, true),
+    key: secret.key,
+    note: secret.note,
+    projectIds: secret.projects.map(
+      (project: unknown) => usable(session, project).id,
+    ),
+    revisionDate: secret.revisionDate,
+    write: secret.write,
+  };
+}
+
+/** History is optional. A version records the value written at that time. */
+export async function inHistory(
+  transport: Transport,
+  session: BitwardenSession,
+  secret: SecretDetails,
+): Promise<boolean> {
+  try {
+    const versions = await providerJson(
+      transport,
+      session.apiUrl + "/secrets/" + secret.id + "/versions",
+      { headers: bearer(session) },
+    );
+    if (!Array.isArray(versions.data)) return false;
+    for (const version of versions.data)
+      if (
+        version.secretId === secret.id &&
+        (await decryptBitwarden(
+          version.value,
+          session.organizationKey,
+          true,
+        )) === secret.value
+      )
+        return true;
+  } catch {
+    // Missing, disabled or unreadable history cannot promise recovery.
+  }
+  return false;
+}
+
+/** PUT replaces the whole record. The caller must verify the result with a fresh read. */
+export async function updateSecret(
+  transport: Transport,
+  session: BitwardenSession,
+  secret: SecretDetails,
+  value: string,
+  beforeSend: () => void,
+): Promise<void> {
+  if (secret.projectIds.length !== 1)
+    throw new HttpError(502, "vault_reply_invalid");
+  const body = JSON.stringify({
+    key: secret.key,
+    value: await encryptBitwarden(value, session.organizationKey),
+    note: secret.note,
+    projectIds: secret.projectIds,
+    valueChanged: true,
+  });
+  beforeSend();
+  await providerJson(transport, session.apiUrl + "/secrets/" + secret.id, {
+    method: "PUT",
+    headers: { ...bearer(session), "Content-Type": "application/json" },
+    body,
+  });
 }
