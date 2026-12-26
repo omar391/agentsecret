@@ -14,9 +14,9 @@ export const value = "synthetic-deposit-é";
 export const echoed = "synthetic-upstream-error";
 export const version = "11111111-1111-4111-8111-111111111111";
 const type = "secret_text";
-export const ok = (result: unknown) => ({
+export const ok = (result: unknown, result_info?: unknown) => ({
   status: 200,
-  body: JSON.stringify({ success: true, errors: [], result }),
+  body: JSON.stringify({ success: true, errors: [], result, result_info }),
 });
 
 export async function fixture(t: TestContext, route = "deposit") {
@@ -42,11 +42,13 @@ export async function fixture(t: TestContext, route = "deposit") {
     "/workers/scripts/test-worker";
   const state = {
     bindings: [{ type, name: "OLD" }] as unknown,
+    runtime: undefined as unknown,
     latest: version,
     live: version,
     percent: 100,
     status: 200,
     secrets: [] as unknown,
+    secretPage: undefined as unknown,
     post: async (_path: string) => ok(null),
     put: async () => ok({ name: "TARGET", type, text: value }),
     onRead: async () => {},
@@ -58,7 +60,7 @@ export async function fixture(t: TestContext, route = "deposit") {
     if (init.method === "PUT") return state.put();
     if (init.method === "POST") return state.post(url.slice(base.length));
     if (state.status !== 200) return { status: state.status, body: echoed };
-    if (url === base + "/secrets") return ok(state.secrets);
+    if (url === base + "/secrets") return ok(state.secrets, state.secretPage);
     if (url === base + "/deployments")
       return ok({
         deployments: [
@@ -69,7 +71,10 @@ export async function fixture(t: TestContext, route = "deposit") {
       return ok({ items: [{ id: state.latest }] });
     if (url === base + "/versions/" + state.live) {
       await state.onRead();
-      return ok({ id: state.live, resources: { bindings: state.bindings } });
+      return ok({
+        id: state.live,
+        resources: { bindings: state.bindings, script_runtime: state.runtime },
+      });
     }
     throw new Error(echoed);
   };

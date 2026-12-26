@@ -33,6 +33,7 @@ const rollout = {
   versions: [{ version_id: next, percentage: 100 }],
 };
 const deployed = { result: "deployed", versionId: next };
+const runtime = { compatibility_date: "2024-02-29" };
 
 async function setup(t: TestContext) {
   const w = await fixture(t, "deploy");
@@ -52,8 +53,12 @@ async function setup(t: TestContext) {
   };
   const request = (patch = {}) => r.daemon.command({ ...input, ...patch });
   state.bindings = [];
+  state.runtime = runtime;
   const upload = () =>
-    ok({ id: next, resources: { bindings: state.bindings } });
+    ok({
+      id: next,
+      resources: { bindings: state.bindings, script_runtime: state.runtime },
+    });
   const activate = () =>
     ok({ ...rollout, id: "44444444-4444-4444-8444-444444444444" });
   state.post = async (path) => {
@@ -155,6 +160,42 @@ test("production, secrets and privileged bindings fail closed without an indepen
   w.clean();
 });
 
+test("a binding-free isolated Worker must pass a configured verifier", async (t) => {
+  const w = await setup(t);
+  w.r.options.verifyBuild = async () => undefined;
+  w.r.restart();
+  const receipt = w.request();
+  assert.deepEqual(await w.view(), { error: "request_unknown" });
+  assert.equal(await receipt, "independent_build_unavailable");
+});
+
+test("refuse a paged secret list even when the first page matches", async (t) => {
+  const w = await setup(t);
+  w.state.secretPage = { page: 1, total_pages: 2 };
+  const receipt = w.request();
+  assert.deepEqual(await w.view(), { error: "request_unknown" });
+  assert.equal(await receipt, "deploy_refused");
+});
+
+test("deploy requires a valid compatibility date and no other runtime settings", async (t) => {
+  const w = await setup(t);
+  for (const settings of [
+    undefined,
+    {},
+    { compatibility_date: "2025-02-29" },
+    { ...runtime, compatibility_flags: ["nodejs_compat"] },
+    { ...runtime, limits: { cpu_ms: 10 } },
+    { ...runtime, exports: {} },
+    { ...runtime, migration_tag: "v1" },
+    { ...runtime, unknown: false },
+  ]) {
+    w.state.runtime = settings;
+    const receipt = w.request();
+    assert.deepEqual(await w.view(), { error: "request_unknown" });
+    assert.equal(await receipt, "deploy_refused");
+  }
+});
+
 test("independent build must match the full commit and original bytes, even during approval", async (t) => {
   const w = await setup(t);
   const proof = { digest, commit: "0".repeat(40) };
@@ -200,6 +241,8 @@ test("page and passkey cover targets and secrets, multipart contains exactly the
     digest,
     "API (secret_text)",
     "Existing secrets: API",
+    "compatibility date " + runtime.compatibility_date,
+    "Static assets are not kept.",
     "DB (d1) -> " + db.id,
     "KV (kv_namespace) -> " + kv.namespace_id,
     "BUCKET (r2_bucket) -> test-bucket",
@@ -240,7 +283,7 @@ test("page and passkey cover targets and secrets, multipart contains exactly the
   assert.deepEqual([...form.keys()], ["metadata", "worker.js"]);
   assert.deepEqual(JSON.parse(String(form.get("metadata"))), {
     main_module: "worker.js",
-    compatibility_date: "2025-01-01",
+    compatibility_date: runtime.compatibility_date,
     bindings: [bucket, db, kv],
     keep_bindings: ["secret_text"],
   });
@@ -271,6 +314,7 @@ for (const scenario of [
   "unknown binding",
   "extra field",
   "changed target",
+  "changed runtime",
   "new binding",
   "live version",
   "expiry",
@@ -290,6 +334,8 @@ for (const scenario of [
       w.state.bindings = [{ type: "mystery", name: "DB" }];
     if (scenario === "extra field") w.state.bindings = [{ ...db, text: value }];
     if (scenario === "changed target") w.state.bindings = [{ ...db, id: next }];
+    if (scenario === "changed runtime")
+      w.state.runtime = { compatibility_date: "2025-01-01" };
     if (scenario === "new binding")
       w.state.bindings = [db, { ...db, name: "SECOND" }];
     if (scenario === "live version") w.state.live = w.state.latest = next;
@@ -314,6 +360,7 @@ for (const scenario of [
   "partial",
   "timeout",
   "extra binding",
+  "changed runtime",
   "live race",
   "cancel",
   "expiry",
@@ -327,12 +374,13 @@ for (const scenario of [
         if (scenario === "timeout") throw new Error(token);
         if (scenario === "redirect") return { status: 307, body: echoed };
         if (scenario === "partial") return ok({ id: next });
-        if (scenario === "extra binding")
-          return ok({ id: next, resources: { bindings: [db] } });
+        w.state.latest = next;
+        if (scenario === "extra binding") w.state.bindings = [db];
+        if (scenario === "changed runtime")
+          w.state.runtime = { compatibility_date: "2025-01-01" };
         if (scenario === "live race") w.state.live = next;
         if (scenario === "expiry") w.r.clock.tick = w.r.clock.value + 300000;
         if (scenario === "cancel") await w.post({ cancel: true });
-        w.state.latest = next;
         return w.posts().length === 1 ? w.upload() : w.activate();
       };
       const receipt = w.request();

@@ -98,6 +98,14 @@ test("config rejects unknown or broad rights, obsolete pins, path tricks and cla
   );
 });
 
+test("refuse a source name that would put the Worker token on the page", async (t) => {
+  const w = await fixture(t);
+  w.data.key = w.fake.seed("source " + token, value).key;
+  const receipt = w.start();
+  assert.deepEqual(await w.view(), { error: "request_unknown" });
+  assert.equal(await receipt, "deposit_refused");
+});
+
 test("stored source shows sorted mixed bindings, reads twice and sends one live PUT", async (t) => {
   const w = await fixture(t);
   const db = { name: "DB", type: "d1", id: "synthetic-db-id" };

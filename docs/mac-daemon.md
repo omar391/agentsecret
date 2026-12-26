@@ -167,7 +167,9 @@ Root may set `workerDeploy` in the daemon config at startup. Use the same `accou
 agentsecret daemon deploy --worker <script> --folder <absolute-path> --commit <40-lowercase-hex-digits>
 ```
 
-Supply a folder containing only a self-contained UTF-8 ES module named `worker.js` (1 byte to 3 MiB). The owner must own both folder and file and the daemon must be able to read them. Use a physical path without links. The daemon reads the file once, computes SHA-256 over its bytes and generates the [upload metadata](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) with compatibility date `2025-01-01`. It runs no build commands. Changing the file later cannot change this upload.
+Supply a folder containing only a self-contained UTF-8 ES module named `worker.js` (1 byte to 3 MiB). The owner must own both folder and file and the daemon must be able to read them. Use a physical path without links. The daemon reads the file once, computes SHA-256 over its bytes and generates the [upload metadata](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) with the live compatibility date. It runs no build commands. Changing the file later cannot change this upload.
+
+**Static assets are not kept.** Check the compatibility date on the approval page. The daemon requires `script_runtime` to contain only a valid compatibility date. It refuses flags, limits, exports, migration tags and all other runtime fields. It rechecks the date after approval and on the staged version before routing traffic.
 
 Review the account, Worker, live version, bindings, secret names, commit and digest on the approval page. The test commit is caller-supplied. Each attempt needs its own Touch ID approval within five minutes. There are no standing grants. The daemon cross-checks the secret list against the live version. With independent proof the supported binding shapes are existing D1 IDs, KV namespace IDs, R2 bucket names and secret names. Cloudflare retains secret values. Unknown or changed bindings stop the deploy.
 

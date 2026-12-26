@@ -127,6 +127,18 @@ function serving(deployment: any) {
   return version;
 }
 
+function checkedRuntime(runtime: any) {
+  const date = runtime?.compatibility_date;
+  if (
+    typeof date !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+    new Date(date).toISOString().slice(0, 10) !== date ||
+    Object.keys(runtime).length !== 1
+  )
+    throw new Error("runtime_refused");
+  return { compatibility_date: date };
+}
+
 export function workerApi(
   target: WorkerDeposit | WorkerDeploy,
   token: string,
@@ -186,8 +198,15 @@ export function workerApi(
       seen.add(b.name);
     }
     actual.sort((a, b) => (a.name < b.name ? -1 : 1));
+    const state =
+      "environment" in target
+        ? {
+            bindings: actual,
+            script_runtime: checkedRuntime(detail.resources.script_runtime),
+          }
+        : actual;
     // Ignore object key order at every depth, preserving nested array order.
-    const canonical = JSON.stringify(actual, (_, value) =>
+    const canonical = JSON.stringify(state, (_, value) =>
       value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(
             Object.keys(value)

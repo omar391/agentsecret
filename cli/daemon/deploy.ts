@@ -23,7 +23,6 @@ export type BuildVerifier = (request: {
 
 const moduleName = "worker.js";
 const limit = 3 * 1024 * 1024;
-const compatibility = "2025-01-01";
 
 // The Mac daemon already requires node:ffi. Anchor the read in the opened
 // directory even if an ancestor is renamed while listing its contents.
@@ -173,7 +172,14 @@ export function bundle(
         throw new EntryError("independent_build_mismatch");
     },
     plan(canonical: string) {
-      const bindings: Record<string, string>[] = JSON.parse(canonical);
+      const {
+        bindings,
+        script_runtime,
+      }: {
+        bindings: Record<string, string>[];
+        script_runtime: { compatibility_date: string };
+      } = JSON.parse(canonical);
+      const compatibility = script_runtime.compatibility_date;
       const details = bindings.map(describe);
       const secrets = bindings
         .filter((b) => b.type === "secret_text")
@@ -189,6 +195,7 @@ export function bundle(
           : "Isolated test only. Commit supplied by caller, no independent build.",
         "Module: " + moduleName + " (compatibility date " + compatibility + ")",
         "Effect: Upload one version and route 100% of live traffic to it.",
+        "Static assets are not kept.",
       ];
       if (text.join("\n").length > 48000) throw new Error("bindings_refused");
       return {
