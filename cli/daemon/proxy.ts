@@ -113,7 +113,10 @@ export function createProxy(options: {
     if (!hosts.has(headers.host ?? "")) throw new Error("host_refused");
     if (
       Object.keys(headers).some(
-        (name) => name === "origin" || name.startsWith("sec-fetch-"),
+        (name) =>
+          name === "origin" ||
+          (name.startsWith("sec-fetch-") &&
+            (name !== "sec-fetch-mode" || headers[name] !== "cors")),
       )
     )
       throw new Error("browser_refused");

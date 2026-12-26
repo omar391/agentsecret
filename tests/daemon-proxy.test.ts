@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { proxyWarning } from "../cli/daemon/commands";
 import {
   existsSync,
   readdirSync,
@@ -437,4 +438,85 @@ test("streams pass through unbuffered with little added delay", async () => {
     await r.close();
   }
   assert.equal(existsSync(r.folder), false);
+});
+
+test("Node fetch works, but browser requests and preflights never reach the provider", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const token = await granted(r);
+  const good = auth(token);
+  const cors = { ...good, "sec-fetch-mode": "cors" };
+  const response = await fetch(`http://127.0.0.1:${r.proxyPort}${PATH}`, {
+    method: "POST",
+    headers: { ...good, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { text: "fake reply" });
+  assert.equal(r.seen.length, 1);
+  for (const extra of [
+    ...["cross-site", "same-origin", "none"].map((site) => ({
+      "sec-fetch-site": site,
+    })),
+    { "sec-fetch-dest": "empty" },
+    { "sec-fetch-user": "?1" },
+    { "sec-fetch-x": "" },
+    { origin: "null" },
+    { origin: "" },
+    ...["no-cors", "navigate", "same-origin", "cors, cors", "CORS", ""].map(
+      (mode) => ({ "sec-fetch-mode": mode }),
+    ),
+  ] as Record<string, string>[]) {
+    const reply = await send(r.proxyPort, PATH, {
+      headers: { ...cors, ...extra },
+    });
+    assert.equal(reply.status, 403, JSON.stringify(extra));
+    assert.equal(JSON.parse(reply.body).error.type, "browser_refused");
+  }
+  const preflight = await send(r.proxyPort, PATH, {
+    method: "OPTIONS",
+    headers: {
+      origin: "https://example.com",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "authorization",
+    },
+  });
+  assert.equal(preflight.status, 403);
+  assert.ok(
+    !Object.keys(preflight.headers).some((name) =>
+      name.startsWith("access-control-"),
+    ),
+  );
+  const cookie = `token=${token}`;
+  for (const reply of [
+    await send(r.proxyPort, PATH + "?" + cookie, {
+      method: "GET",
+      headers: { cookie },
+    }),
+    await send(r.proxyPort, PATH, {
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: cookie,
+    }),
+    await send(r.proxyPort, PATH, {
+      headers: { cookie },
+      body: JSON.stringify({ token }),
+    }),
+  ])
+    assert.ok([401, 403].includes(reply.status));
+  assert.equal(r.seen.length, 1);
+});
+
+test("grant warns by variable name only unless loopback is listed", () => {
+  assert.equal(proxyWarning({}), undefined);
+  for (const name of ["HTTP_PROXY", "http_proxy"]) {
+    const env = { [name]: "http://user:private@example.com" };
+    const warning = proxyWarning({ ...env, NO_PROXY: "localhost,127.0.0.10" })!;
+    assert.ok(warning.includes(name));
+    assert.doesNotMatch(warning, /private|example/);
+    assert.equal(
+      proxyWarning({ ...env, NO_PROXY: "localhost, 127.0.0.1" }),
+      undefined,
+    );
+    assert.equal(proxyWarning({ ...env, no_proxy: "127.0.0.1" }), undefined);
+  }
 });

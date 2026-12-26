@@ -245,7 +245,25 @@ function remove(options: Options): void {
 
 type Values = Record<string, string | boolean | undefined>;
 
+export function proxyWarning(env: NodeJS.ProcessEnv): string | undefined {
+  const proxies = ["HTTP_PROXY", "http_proxy"].filter((name) => env[name]);
+  if (!proxies.length) return;
+  const exceptions = [env.NO_PROXY, env.no_proxy].filter(
+    (value) => value !== undefined,
+  );
+  if (
+    exceptions.length &&
+    exceptions.every((list) =>
+      list.split(",").some((host) => host.trim() === "127.0.0.1"),
+    )
+  )
+    return;
+  return `Warning: ${proxies.join(" and ")} may send your local token and request to a proxy. Set NO_PROXY and no_proxy to 127.0.0.1,localhost.`;
+}
+
 async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
+  const warning = proxyWarning(process.env);
+  if (warning) console.error(warning);
   const { name, provider, secret } = values;
   const request = {
     name,

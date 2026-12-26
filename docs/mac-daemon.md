@@ -129,6 +129,10 @@ The daemon rereads a key every 10 minutes. If that fails, it keeps the key it ha
 
 Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value. It can also use up the ten requests a minute, so that your own request has to wait. The audit log shows requests that got as far as a page to approve.
 
+### Proxy settings on your Mac
+
+If `HTTP_PROXY` or `http_proxy` is set, a program may send calls for `127.0.0.1` to that proxy, with the local token and everything in the call. We saw this with curl, Bun, and Node when `NODE_USE_ENV_PROXY=1`. Set `NO_PROXY=127.0.0.1,localhost` (and `no_proxy`) for every program that uses the daemon.
+
 ## Which account
 
 - **No project (shortest).** `daemon add` creates the project `agentsecret`. The machine account that made it can also write to it, so whoever gets the token can add and change keys, not only read them.
