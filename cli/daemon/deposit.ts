@@ -125,12 +125,13 @@ export function workerDeposits(options: {
         value = openValue(record.value);
         if (value === auth.value) throw new Error("secret_refused");
       }
-      await worker.inspect(check);
+      const live = await worker.inspect(check);
       check();
-      return { worker, name, revision, value, token: auth.value };
+      return { worker, live, name, revision, value, token: auth.value };
     };
 
-    const textFor = (name: string) =>
+    type Snapshot = Awaited<ReturnType<typeof inspect>>;
+    const textFor = ({ name, live }: Snapshot) =>
       [
         "AgentSecret Worker deposit",
         "Source: " + name,
@@ -138,11 +139,12 @@ export function workerDeposits(options: {
         "Cloudflare account: " + target.account,
         "Worker: " + target.worker,
         "Environment: default (live)",
-        "Version: " + target.version,
+        "Version: " + live.version,
         "Existing bindings:",
-        ...(target.bindings.length
-          ? target.bindings.map((b) => "  " + b + " (secret_text)")
+        ...(live.bindings.length
+          ? live.bindings.map((b) => "  " + b.name + " (" + b.type + ")")
           : ["  None"]),
+        "Other binding details are not shown.",
         "Effect: Set this secret and deploy a new version immediately.",
         "Use: one time",
         "Expires: " + new Date(expires).toISOString(),
@@ -150,13 +152,14 @@ export function workerDeposits(options: {
       ].join("\n");
     // The socket ticket only routes the page. Each attempt has its own daemon ID.
     const salt = randomBytes(32);
-    const freeze = (s: Awaited<ReturnType<typeof inspect>>) => {
-      const text = textFor(s.name);
+    const freeze = (s: Snapshot) => {
+      const text = textFor(s);
       // Even an inconsistent read with an unchanged revision cannot substitute a value.
       // Keep the salt private so the page cannot test guesses about a stored value.
       const fingerprint = createHash("sha256")
         .update(salt)
-        .update(s.token + "\0" + s.value)
+        .update(s.token + "\0" + s.value + "\0")
+        .update(s.live.canonical)
         .digest("hex");
       const challenge = challengeFor(
         id,

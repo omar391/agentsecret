@@ -56,16 +56,30 @@ test("only one root-selected live destination, never terminal or socket data", a
   assert.equal(w.calls.length, 0);
 });
 
-test("config rejects unknown or broad rights, duplicate bindings, path tricks and class changes", async (t) => {
+test("disabled deposit floods preserve earlier audit entries", async (t) => {
+  const w = await fixture(t);
+  w.r.options.workerDeposit = undefined;
+  w.r.restart();
+  const audit = () => w.r.daemon.command({ command: "audit" });
+  const before = (await audit()) as unknown[];
+  for (let i = 0; i < 250; i++)
+    assert.equal(await w.start(), "deposit_disabled");
+  const after = (await audit()) as unknown[];
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(after.length, before.length + 20);
+  assert.equal(w.calls.length, 0);
+});
+
+test("config rejects unknown or broad rights, obsolete pins, path tricks and class changes", async (t) => {
   const { r, target } = await fixture(t);
   for (const change of [
     { scope: "admin" },
     { scope: undefined },
     { worker: "other/../test" },
-    { version: "?foo" },
+    { version },
     { account: "a/../" },
     { secretId: OTHER_SECRET_ID },
-    { bindings: ["A", "A"] },
+    { bindings: ["OLD"] },
     { tokenId: SECRET_ID, secretId: undefined },
     { url: "elsewhere" },
   ]) {
@@ -83,9 +97,16 @@ test("config rejects unknown or broad rights, duplicate bindings, path tricks an
   );
 });
 
-test("stored source signs all metadata, reads both records twice, sends exactly one live PUT", async (t) => {
+test("stored source shows sorted mixed bindings, reads twice and sends one live PUT", async (t) => {
   const w = await fixture(t);
+  const db = { name: "DB", type: "d1", id: "synthetic-db-id" };
+  const plain = { name: "LABEL", type: "plain_text", text: echoed };
+  const old = { name: "OLD", type: "secret_text" };
+  w.state.bindings = [old, plain, db];
   const receipt = w.start();
+  const page = await w.view();
+  for (const hidden of [echoed, db.id])
+    assert.ok(!JSON.stringify(page).includes(hidden));
   const signed = await w.sign();
   const { text } = signed;
   for (const part of [
@@ -96,7 +117,7 @@ test("stored source signs all metadata, reads both records twice, sends exactly 
     w.target.worker,
     "default (live)",
     version,
-    "OLD (secret_text)",
+    "  DB (d1)\n  LABEL (plain_text)\n  OLD (secret_text)\nOther binding details are not shown.",
     "deploy a new version immediately",
     "Use: one time",
     new Date(w.r.clock.value + 300000).toISOString(),
@@ -105,6 +126,11 @@ test("stored source signs all metadata, reads both records twice, sends exactly 
   for (const secret of [value, token, echoed])
     assert.ok(!text.includes(secret));
   assert.match(text, /Request: [a-f0-9]{32}$/);
+  w.state.bindings = [
+    db,
+    old,
+    { text: echoed, type: "plain_text", name: "LABEL" },
+  ];
   const reply = await w.post(signed);
   assert.deepEqual(reply, { result: "stored" });
   assert.equal(await receipt, "stored");
@@ -137,6 +163,21 @@ test("stored source signs all metadata, reads both records twice, sends exactly 
     "result",
   ]);
   w.clean(reply, audit);
+});
+
+test("each deposit pins the current version without a restart or config edit", async (t) => {
+  const w = await fixture(t);
+  w.state.bindings = [];
+  for (const live of [version, "22222222-2222-4222-8222-222222222222"]) {
+    w.state.live = w.state.latest = live;
+    const receipt = w.start();
+    const signed = await w.sign();
+    assert.ok(signed.text.includes("Version: " + live));
+    assert.deepEqual(await w.post(signed), { result: "stored" });
+    assert.equal(await receipt, "stored");
+    w.state.bindings = [{ name: "TARGET", type: "secret_text" }];
+  }
+  assert.equal(w.writes().length, 2);
 });
 
 test("the served page masks, freezes, signs and clears the entered value", async (t) => {
@@ -198,10 +239,11 @@ test("the served page masks, freezes, signs and clears the entered value", async
 
 for (const [reason, change] of Object.entries({
   unreadable: { bindings: null },
-  missing: { bindings: [] },
-  outside: { bindings: [{ name: "OTHER", type: "secret_text" }] },
+  name: { bindings: [{ name: "BAD\nNAME", type: "secret_text" }] },
+  type: { bindings: [{ name: "OLD", type: "bad type" }] },
   duplicate: { bindings: Array(2).fill({ name: "OLD", type: "secret_text" }) },
-  database: { bindings: [{ name: "OLD", type: "d1", id: echoed }] },
+  destination: { bindings: [{ name: "TARGET", type: "d1", id: echoed }] },
+  version: { live: "?foo", latest: "?foo" },
   redirect: { status: 302 },
   denial: { status: 403 },
   staged: { latest: SECRET_ID },
@@ -221,6 +263,9 @@ for (const [reason, change] of Object.entries({
   });
 
 for (const reason of [
+  "live version",
+  "plain text",
+  "nested binding",
   "edit",
   "revision",
   "inconsistent",
@@ -237,6 +282,9 @@ for (const reason of [
 ]) {
   test("approval cannot survive " + reason, async (t) => {
     const w = await fixture(t);
+    const plain = { name: "LABEL", type: "plain_text", text: echoed };
+    const other = { name: "OTHER", type: "custom", config: { id: 1 } };
+    w.state.bindings = [plain, other];
     const entry =
       reason === "entry"
         ? value
@@ -248,6 +296,15 @@ for (const reason of [
     const receipt = w.start(entry ? { source: "new" } : {});
     const proof = await w.sign(entry);
     switch (reason) {
+      case "live version":
+        w.state.live = w.state.latest = "22222222-2222-4222-8222-222222222222";
+        break;
+      case "plain text":
+        plain.text = "changed";
+        break;
+      case "nested binding":
+        other.config.id++;
+        break;
       case "edit":
         proof.text += "!";
         break;

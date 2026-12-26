@@ -1,14 +1,11 @@
-/** One pre-existing script, at one reviewed version. No redirects or automatic retries. */
+/** One pre-existing script, at the version approved for this request. No redirects or retries. */
 import { request } from "node:https";
 import type { SecretClasses } from "./classes";
 
 export interface WorkerDeposit {
   account: string;
   worker: string;
-  version: string;
   binding: string;
-  /** Exact list of existing secret_text names. No other binding kinds accepted. */
-  bindings: string[];
   tokenId: string;
   tokenRevision: string;
   scope: "single-worker-editor";
@@ -23,9 +20,7 @@ export function reserve(target: WorkerDeposit, classes: SecretClasses) {
   const {
     account,
     worker,
-    version,
     binding,
-    bindings,
     tokenId,
     tokenRevision,
     scope,
@@ -38,13 +33,7 @@ export function reserve(target: WorkerDeposit, classes: SecretClasses) {
     !/^[a-f0-9]{32}$/.test(account) ||
     typeof worker !== "string" ||
     !/^[a-z0-9_][a-z0-9_-]{0,62}$/.test(worker) ||
-    typeof version !== "string" ||
-    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(version) ||
     !name(binding) ||
-    !Array.isArray(bindings) ||
-    bindings.length > 32 ||
-    !bindings.every(name) ||
-    new Set(bindings).size !== bindings.length ||
     scope !== "single-worker-editor" ||
     typeof tokenRevision !== "string" ||
     !Number.isFinite(Date.parse(tokenRevision)) ||
@@ -104,7 +93,7 @@ export function workerApi(
   token: string,
   transport = send,
 ) {
-  const { account, worker, version, binding, bindings } = target;
+  const { account, worker, binding } = target;
   const base = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${worker}`;
   const headers = { Authorization: "Bearer " + token };
 
@@ -119,12 +108,14 @@ export function workerApi(
   async function inspect(check: () => void) {
     const current = (await get("/deployments")).deployments;
     const live = current?.[0]?.versions;
+    const version = live?.[0]?.version_id;
     if (
       !Array.isArray(current) ||
       !Array.isArray(live) ||
       live.length !== 1 ||
       live[0].percentage !== 100 ||
-      live[0].version_id !== version
+      typeof version !== "string" ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(version)
     )
       throw new Error("worker_changed");
     check();
@@ -134,19 +125,35 @@ export function workerApi(
     check();
     const detail = await get("/versions/" + version);
     const actual = detail.resources?.bindings;
-    const expected = new Set(bindings);
-    if (
-      detail.id !== version ||
-      !Array.isArray(actual) ||
-      actual.some(
-        (b) =>
-          b?.type !== "secret_text" ||
-          !expected.delete(b.name) ||
-          Object.keys(b).length !== 2,
-      ) ||
-      expected.size
-    )
+    if (detail.id !== version || !Array.isArray(actual))
       throw new Error("bindings_refused");
+    const seen = new Set<string>();
+    for (const b of actual) {
+      if (
+        !name(b?.name) ||
+        !name(b.type) ||
+        seen.has(b.name) ||
+        (b.name === binding && b.type !== "secret_text")
+      )
+        throw new Error("bindings_refused");
+      seen.add(b.name);
+    }
+    actual.sort((a, b) => (a.name < b.name ? -1 : 1));
+    // Ignore object key order at every depth, preserving nested array order.
+    const canonical = JSON.stringify(actual, (_, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.keys(value)
+              .sort()
+              .map((k) => [k, value[k]]),
+          )
+        : value,
+    );
+    return {
+      version,
+      bindings: actual.map(({ name, type }) => ({ name, type })),
+      canonical,
+    };
   }
 
   async function put(text: string) {

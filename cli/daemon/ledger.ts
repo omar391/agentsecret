@@ -92,7 +92,13 @@ export class AuditLog {
   ) {}
 
   write(event: AuditEvent): void {
-    if (event.event.endsWith("_refused")) {
+    if (
+      event.event.endsWith("_refused") ||
+      (event.event === "worker_deposit" &&
+        !["stored", "write_denied", "outcome_unknown"].includes(
+          event.result ?? "",
+        ))
+    ) {
       const minute = Math.floor(this.now() / 60_000);
       if (minute !== this.#minute) this.#refusals = 0;
       this.#minute = minute;

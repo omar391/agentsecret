@@ -131,13 +131,15 @@ Any program running as you can ask for a grant, and so can learn the name of a s
 
 ### Worker deposits (off by default)
 
-Keep this off for sensitive data. Anyone who can deploy code to the Worker can read its secrets. The daemon checks the version twice, but cannot prevent a separate deploy between its last check and the write. Independent build verification and closing other deploy paths are still required.
+Keep deposits off for sensitive values until deploys are independently checked and other deploy paths are closed. Anyone who can deploy code to the Worker can read its secrets. Pinning a version to a request does not prove the Worker's code was reviewed. A separate deploy can still happen between the daemon's last check and the write.
 
-The only switch is the optional `workerDeposit` object in root's daemon `config.json`. Omit it to disable deposits. For an isolated test, root must review and pin the following together at startup.
+The only switch is the optional `workerDeposit` object in root's daemon `config.json`. Omit it to disable deposits. Remove the old `version` and `bindings` fields if present. Root configures the following at startup.
 
-- `account`, `worker`, `version` and `binding` select one existing script, its reviewed version ID and one destination. That version must be latest and serve all traffic. `bindings` lists every existing `secret_text` name, or `[]`. Other binding types are refused.
+- `account`, `worker` and `binding` select one existing script and one destination. The destination must be absent or already a `secret_text` binding.
 - `tokenId` and `tokenRevision` identify a dedicated Bitwarden record and its exact revision date. Set `scope` to `single-worker-editor` only after verifying that the token has solely [Editor on this Worker](https://developers.cloudflare.com/workers/authorization/workers/). The daemon trusts that review. It cannot detect later policy changes from the token itself. Its ID is permanently reserved as `cloudflare`.
 - Optional `secretId` clears one separate Bitwarden ID for the `deposit` class. Never select AI or OAuth credentials. Keep class state through restarts and avoid downgrades.
+
+Each request pins the live version, which must be the latest and serve 100% of traffic. The approval page shows that version and every binding's name and type in name order. Binding values, IDs and other details stay hidden. The daemon checks the version and full bindings again just before writing. It refuses changes, unreadable lists, malformed names or types, and duplicate names.
 
 ```sh
 agentsecret daemon deposit --worker <script> --binding <name> --mode live --source new
@@ -145,7 +147,7 @@ agentsecret daemon deposit --worker <script> --binding <name> --mode live --sour
 
 Enter a new single-line value only in the masked field on the trusted page. For a stored value, replace `new` with the cleared ID. Check the account, version, source and bindings. Touch ID approves one immediate live deployment within five minutes of the request. Cancel on the page or stop the waiting command before the write. Restart discards pending approvals.
 
-Only `stored` confirms success. After `outcome_unknown` or a lost connection, check Cloudflare before requesting another approval. The daemon never retries. A successful write creates a new version, so root must review the new version and bindings before another deposit.
+Only `stored` confirms success. After `outcome_unknown` or a lost connection, check Cloudflare before requesting another approval. The daemon never retries. A successful write creates a new version. The next request reads it without a config change or restart.
 
 ### Secret classes
 

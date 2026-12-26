@@ -30,9 +30,7 @@ export async function fixture(t: TestContext) {
   const target: WorkerDeposit = {
     account: "a".repeat(32),
     worker: "test-worker",
-    version,
     binding: "TARGET",
-    bindings: ["OLD"],
     scope: "single-worker-editor",
     tokenId: auth.id,
     tokenRevision: auth.revisionDate,
@@ -65,9 +63,9 @@ export async function fixture(t: TestContext) {
       });
     if (url === base + "/versions")
       return ok({ items: [{ id: state.latest }] });
-    if (url === base + "/versions/" + version) {
+    if (url === base + "/versions/" + state.live) {
       await state.onRead();
-      return ok({ id: version, resources: { bindings: state.bindings } });
+      return ok({ id: state.live, resources: { bindings: state.bindings } });
     }
     throw new Error(echoed);
   };
