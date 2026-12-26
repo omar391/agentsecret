@@ -11,6 +11,7 @@ import type { SecretClasses } from "./classes";
 import { readJson, writeJson } from "./enrolment";
 import type { Grant, GrantBook, GrantKind } from "./grants";
 import type { AuditLog, Usage } from "./ledger";
+import type { Passkey } from "./passkey";
 import { openValue, type VaultApi } from "./vault-api";
 
 interface UpdateFields {
@@ -92,6 +93,7 @@ export function secretUpdater(options: {
   api: VaultApi;
   grants: GrantBook;
   classes: SecretClasses;
+  passkey: () => Passkey | null;
   usage: Usage;
   audit: AuditLog;
   file: string;
@@ -100,6 +102,8 @@ export function secretUpdater(options: {
   const { api, grants, classes, usage, audit, file } = options;
   let updates = loadUpdates(file);
   function prune() {
+    // With no readable passkey no grant looks live; keep the state for later.
+    if (!options.passkey()) return;
     const live = new Set(
       grants
         .list()
@@ -109,7 +113,11 @@ export function secretUpdater(options: {
     const dead = Object.keys(updates).filter((id) => !live.has(id));
     if (!dead.length) return;
     for (const id of dead) delete updates[id];
-    writeJson(file, updates);
+    try {
+      writeJson(file, updates);
+    } catch {
+      // Stale entries are harmless; the grant change must still finish.
+    }
   }
   prune();
   let busy = false;

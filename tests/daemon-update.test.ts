@@ -2,7 +2,9 @@ import { createHmac } from "node:crypto";
 import { AuditLog } from "../cli/daemon/ledger";
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -515,6 +517,68 @@ test("update state drops dead grants without dropping live revisions", async (t)
   r.daemon.grants.revoke(NAME);
   r.restart();
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {});
+});
+
+test("revoke and approve finish when dead update state cannot be saved", async (t) => {
+  const { r, allow, update } = await world(t);
+  const file = join(r.options.stateDir, "updates.json");
+  const block = () => {
+    rmSync(file, { recursive: true, force: true });
+    mkdirSync(file);
+  };
+  await allow();
+  await update();
+  block();
+  const forget = t.mock.method(r.daemon.vault, "forget");
+  assert.deepEqual(
+    await r.daemon.command({ command: "grant.revoke", name: NAME }),
+    { revoked: NAME },
+  );
+  assert.equal(forget.mock.callCount(), 1);
+  assert.match(
+    JSON.stringify(await r.daemon.command({ command: "audit" })),
+    /grant_revoked/,
+  );
+  rmSync(file, { recursive: true });
+  await allow();
+  await update(OLD);
+  r.clock.value += 91 * 86400000;
+  block();
+  await allow();
+  assert.ok(r.daemon.grants.active(NAME));
+});
+
+test("startup continues when dead update state cannot be saved", async (t) => {
+  const { r, allow, update } = await world(t);
+  await allow();
+  await update();
+  r.clock.value += 91 * 86400000;
+  const { stateDir } = r.options;
+  chmodSync(stateDir, 0o500);
+  try {
+    r.restart();
+  } finally {
+    chmodSync(stateDir, 0o700);
+  }
+});
+
+test("a start without a readable passkey keeps update state", async (t) => {
+  const { r, allow, update, state } = await world(t);
+  await allow();
+  await update();
+  const saved = state();
+  const passkey = join(r.options.configDir, "passkey.json");
+  const enrolled = readFileSync(passkey);
+  for (const damage of [
+    () => writeFileSync(passkey, "{"),
+    () => rmSync(passkey),
+  ]) {
+    damage();
+    r.restart();
+    writeFileSync(passkey, enrolled);
+    r.restart();
+    assert.deepEqual(state(), saved);
+  }
 });
 
 test("a PUT timeout after delivery leaves read-back a fresh deadline", async (t) => {

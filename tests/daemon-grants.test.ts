@@ -596,7 +596,7 @@ test("a failed grant save leaves only the class claim", async (t) => {
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
     [SECRET_ID]: "proxy",
   });
-  assert.throws(r.restart, /classes_file_damaged/);
+  assert.throws(r.restart, /grants_file_damaged/);
 });
 
 test("large class files still absorb unverifiable AI grants before filtering", async (t) => {

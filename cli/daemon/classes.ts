@@ -35,7 +35,7 @@ export class SecretClasses {
     const file = join(stateDir, "grants.json");
     if (lstatSync(file, { throwIfNoEntry: false })) {
       const stored = readJson(file);
-      if (!Array.isArray(stored)) throw new Error("classes_file_damaged");
+      if (!Array.isArray(stored)) throw new Error("grants_file_damaged");
       for (const grant of stored) {
         const id = grant?.fields?.secretId;
         if (!missing && grant?.kind !== "ai-key") continue;

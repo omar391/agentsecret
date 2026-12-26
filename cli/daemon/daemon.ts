@@ -130,6 +130,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
     api,
     grants,
     classes,
+    passkey,
     usage,
     audit,
     tokenKey,
