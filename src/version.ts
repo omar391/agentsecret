@@ -3,4 +3,4 @@
  * integration metadata. tests/version.test.mjs keeps it equal to package.json,
  * which the release workflow checks against the tag.
  */
-export const VERSION = "3.2.0";
+export const VERSION = "3.3.0";
