@@ -1,11 +1,11 @@
-/** One pending page across adds and deposits. Only the page supplies an entry. */
+/** One pending page across adds and Worker actions. Only the page supplies an entry. */
 import { createHash, randomBytes } from "node:crypto";
 import { verifyAssertion, type Passkey } from "./passkey";
 
 const lifetime = 5 * 60_000;
-type Route = "add" | "deposit";
+type Route = "add" | "deposit" | "deploy";
 type View = { text: string; challenge: string; enter: boolean };
-type Receipt = { result: string; grantId?: string };
+type Receipt = { result: string; grantId?: string; versionId?: string };
 type Pending = {
   route: Route;
   ticket: string;
@@ -44,8 +44,8 @@ export function pendingEntries(options: {
     const id = randomBytes(16).toString("hex");
     const unknown =
       route === "add" ? "save_outcome_unknown" : "outcome_unknown";
-    const refused = route === "add" ? "add_refused" : "deposit_refused";
-    const invalid = route === "add" ? "add_invalid" : "deposit_invalid";
+    const refused = route + "_refused";
+    const invalid = route + "_invalid";
     const report = (code: string) => {
       action.report(code, id);
       return code;
@@ -55,34 +55,37 @@ export function pendingEntries(options: {
     if (!key) return report("no_passkey");
     const expires = now() + lifetime;
     const deadline = tick() + lifetime;
-    let resolve!: (result: string) => void;
-    const receipt = new Promise<string>((done) => {
+    let resolve!: (result: string | Receipt) => void;
+    const receipt = new Promise<string | Receipt>((done) => {
       resolve = done;
     });
     let checking = false;
     let consumed = false;
+    let stopped = false;
     let result: string | undefined;
     const timer = setTimeout(() => cancel("request_expired"), lifetime).unref();
     const abort = () => cancel("cancelled");
-    function finish(code: string) {
+    function finish(code: string, versionId?: string) {
       if (result) return result;
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
       pending = undefined;
       result = report(code);
-      resolve(result);
+      resolve(versionId ? { result, versionId } : result);
       return result;
     }
     function cancel(code: string) {
+      stopped = true;
       return consumed ? unknown : finish(code);
     }
     function check() {
-      if (result || consumed) throw new Error("request_unknown");
+      if (result || stopped) throw new Error("request_unknown");
       if (now() >= expires || tick() >= deadline)
-        throw new Error(finish("request_expired"));
-      if (key !== passkey()) throw new Error(finish("passkey_changed"));
+        throw new Error(cancel("request_expired"));
+      if (key !== passkey()) throw new Error(cancel("passkey_changed"));
     }
     function consume() {
+      if (consumed) throw new Error("request_unknown");
       check();
       consumed = true; // Hold the slot until the write settles, even on disconnect.
     }
@@ -128,7 +131,7 @@ export function pendingEntries(options: {
           { origin, challenge, passkey: key },
         );
         const saved = await view.store(entry, consume);
-        return { ...saved, result: finish(saved.result) };
+        return { ...saved, result: finish(saved.result, saved.versionId) };
       } catch (error) {
         const code = error instanceof EntryError ? error.message : refused;
         return { result: finish(consumed ? unknown : code) };

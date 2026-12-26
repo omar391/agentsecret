@@ -101,7 +101,7 @@ If an install stopped half-way, that program may be missing. Then `agentsecret d
 
 ### Node updates
 
-The daemon calls two system functions through Node's experimental `node:ffi`, so Node is pinned. When the pin in `cli/daemon/paths.ts` changes, run `tests/daemon-service.test.ts` with the new Node on a Mac before release.
+The daemon calls system functions through Node's experimental `node:ffi`, so Node is pinned. When the pin in `cli/daemon/paths.ts` changes, run `tests/daemon-service.test.ts` and `tests/daemon-deploy.test.ts` with the new Node on a Mac before release.
 
 ## Use
 
@@ -117,7 +117,7 @@ The command opens the daemon's approval page and prints its address. Check the s
 2. Type the key only in the masked field. Touch ID approves one create with that exact entry. The CLI sends only public choices and a page ticket. It accepts no key through arguments, standard input, the environment or a file.
 3. The command finishes when storage is confirmed. The browser opens a separate grant for the new secret ID. Check the provider paths, daily limit and expiry before approving access. If the grant fails or expires, the key stays in Bitwarden. Use its ID with `daemon grant` below.
 
-An add or Worker deposit can wait for approval for five minutes. Only one can be pending at a time. Cancel on the page or stop the waiting command before the write. Expiry and daemon restart discard pending approvals. The daemon allows three add attempts per minute.
+An add, Worker deposit or Worker deploy can wait for approval for five minutes. Only one can be pending at a time. Cancel on the page or stop the waiting command before the write. Expiry and daemon restart discard pending approvals. The daemon allows three add attempts per minute.
 
 Only `stored` confirms a save. A write already sent cannot be cancelled. After `save_outcome_unknown` or a lost connection, check Bitwarden before requesting another approval. The daemon never retries the write. It cannot show, change or delete the key.
 
@@ -156,6 +156,22 @@ agentsecret daemon deposit --worker <script> --binding <name> --mode live --sour
 Enter a new single-line value only in the masked field on the trusted page. For a stored value, replace `new` with the cleared ID. Check the account, version, source and bindings. Touch ID approves one immediate live deployment within five minutes of the request. Cancel on the page or stop the waiting command before the write. Restart discards pending approvals.
 
 Only `stored` confirms success. After `outcome_unknown` or a lost connection, check Cloudflare before requesting another approval. The daemon never retries. A successful write creates a new version. The next request reads it without a config change or restart.
+
+### Checked Worker deploys (off by default)
+
+Root may set `workerDeploy` in the daemon config at startup. Use the same `account`, `worker`, `tokenId`, `tokenRevision` and `scope` as for deposits, plus `environment`. Both switches work independently. When both are on they must pin the same existing Worker and token.
+
+**Only a disposable, isolated test Worker with no bindings can deploy in this build.** Root must verify isolation before choosing `isolated-test`. Use `production` otherwise. Production and any Worker with bindings require independent proof and return `independent_build_unavailable` without it. The daemon has a verifier interface only. A verifier must authenticate the artifact digest and reviewed commit against a trusted off-Mac builder, repository and workflow for that Worker. Require branch protection and independent review that the local login cannot bypass or change. The CLI release workflow attests a different artifact and relies on an external command.
+
+```sh
+agentsecret daemon deploy --worker <script> --folder <absolute-path> --commit <40-lowercase-hex-digits>
+```
+
+Supply a folder containing only a self-contained UTF-8 ES module named `worker.js` (1 byte to 3 MiB). The owner must own both folder and file and the daemon must be able to read them. Use a physical path without links. The daemon reads the file once, computes SHA-256 over its bytes and generates the [upload metadata](https://developers.cloudflare.com/workers/configuration/multipart-upload-metadata/) with compatibility date `2025-01-01`. It runs no build commands. Changing the file later cannot change this upload.
+
+Review the account, Worker, live version, bindings, secret names, commit and digest on the approval page. The test commit is caller-supplied. Each attempt needs its own Touch ID approval within five minutes. There are no standing grants. The daemon cross-checks the secret list against the live version. With independent proof the supported binding shapes are existing D1 IDs, KV namespace IDs, R2 bucket names and secret names. Cloudflare retains secret values. Unknown or changed bindings stop the deploy.
+
+The daemon [uploads one version](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/create/), checks the returned bindings, latest version and original live version, then [deploys that version](https://developers.cloudflare.com/api/workers/deployments/methods/create/) at 100%. Another writer can still race the final checks. Only `deployed` with a `versionId` confirms success. After `outcome_unknown` or a lost reply, inspect Cloudflare before requesting another approval. An upload can remain staged. The daemon never retries and refuses a live version that is no longer latest.
 
 ### Secret classes
 

@@ -56,6 +56,7 @@ export class Usage {
 /** The only things an entry may hold. */
 export interface AuditEvent {
   event:
+    | "worker_deploy"
     | "worker_deposit"
     | "started"
     | "passkey_offered"
@@ -92,10 +93,12 @@ export class AuditLog {
   ) {}
 
   write(event: AuditEvent): void {
+    const worker =
+      event.event === "worker_deposit" || event.event === "worker_deploy";
     if (
       event.event.endsWith("_refused") ||
-      (event.event === "worker_deposit" &&
-        !["stored", "write_denied", "outcome_unknown"].includes(
+      (worker &&
+        !["stored", "deployed", "write_denied", "outcome_unknown"].includes(
           event.result ?? "",
         ))
     ) {
@@ -107,7 +110,7 @@ export class AuditLog {
         return;
       }
     }
-    if (this.#dropped && event.event !== "worker_deposit") {
+    if (this.#dropped && !worker) {
       event = { ...event, dropped: this.#dropped };
       this.#dropped = 0;
     }

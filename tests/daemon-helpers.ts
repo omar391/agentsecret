@@ -314,7 +314,7 @@ export async function granted(
 
 /** Execute the actual page script with a software passkey and a manual expiry clock. */
 export async function entryPage(r: Rig, pathname: string) {
-  const nodes: Record<string, any> = { value: {} };
+  const nodes: Record<string, any> = { value: { value: "" } };
   const headers = { host: new URL(r.origin).host, origin: r.origin };
   const script = await send(r.pagePort, "/page.js", { method: "GET", headers });
   let next = "";
@@ -372,6 +372,6 @@ export async function entryPage(r: Rig, pathname: string) {
     TextEncoder,
   });
 
-  assert.equal(nodes.entry.hidden, false);
+  assert.equal(nodes.entry.hidden, pathname.startsWith("/deploy/"));
   return { nodes, expire, next: () => next, reply: () => reply };
 }

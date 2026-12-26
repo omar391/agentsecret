@@ -2,18 +2,23 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { SecretClasses } from "./classes";
 import type { AuditLog } from "./ledger";
+import { bundle, type BuildVerifier } from "./deploy";
 import { challengeFor } from "./passkey";
 import { EntryError, type PendingEntries } from "./entry";
 import { openValue, type VaultApi } from "./vault-api";
 import {
   reserve,
   workerApi,
+  type WorkerDeploy,
   type WorkerDeposit,
   type WorkerTransport,
 } from "./worker";
 
-export function workerDeposits(options: {
-  config?: () => WorkerDeposit | undefined;
+export function workerActions(options: {
+  ownerUid: number;
+  deploy?: () => WorkerDeploy | undefined;
+  verifyBuild?: BuildVerifier;
+  deposit?: () => WorkerDeposit | undefined;
   transport?: WorkerTransport;
   entries: PendingEntries;
   api: VaultApi;
@@ -21,35 +26,62 @@ export function workerDeposits(options: {
   audit: AuditLog;
 }) {
   const { classes, api, entries, audit } = options;
-  const target = structuredClone(options.config?.());
-  if (target !== undefined) reserve(target, classes);
+  const deposit = structuredClone(options.deposit?.());
+  const deploy = structuredClone(options.deploy?.());
+  reserve(deposit, deploy, classes);
 
   return function request(
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ) {
+    const deploying = input.command === "worker.deploy";
+    const route = deploying ? "deploy" : "deposit";
+    const target = deploying ? deploy : deposit;
+    const config = deploying ? options.deploy : options.deposit;
     const report = (result: string, id = randomBytes(16).toString("hex")) => {
-      audit.tryWrite({ event: "worker_deposit", request: id, result });
+      audit.tryWrite({
+        event: deploying ? "worker_deploy" : "worker_deposit",
+        request: id,
+        result,
+      });
       return result;
     };
-    const { command, ticket, worker, binding, mode, source, ...extra } = input;
-    if (mode !== "live") return report("live_only");
-    if (Array.isArray(source) || Array.isArray(binding) || "secrets" in extra)
-      return report("one_secret_only");
-    if (!target) return report("deposit_disabled");
-    const enter = source === "new";
+    const { command, ticket, worker, ...fields } = input;
+    if (!target) return report(route + "_disabled");
     if (
-      Object.keys(extra).length ||
       typeof ticket !== "string" ||
       !/^[a-f0-9]{32}$/.test(ticket) ||
-      worker !== target.worker ||
-      binding !== target.binding ||
-      typeof source !== "string" ||
-      (!enter && source !== target.secretId)
+      worker !== target.worker
     )
-      return report("deposit_invalid");
+      return report(route + "_invalid");
+    const { folder, commit, source } = fields;
+    let prepareBuild: (() => ReturnType<typeof bundle>) | undefined;
+    if (deploying) {
+      if (
+        Object.keys(fields).length !== 2 ||
+        typeof folder !== "string" ||
+        typeof commit !== "string" ||
+        !/^[a-f0-9]{40}$/.test(commit)
+      )
+        return report("deploy_invalid");
+      prepareBuild = () =>
+        bundle(deploy!, folder, commit, options.ownerUid, options.verifyBuild);
+    } else {
+      const { binding, mode, source, ...extra } = fields;
+      if (mode !== "live") return report("live_only");
+      if (Array.isArray(source) || Array.isArray(binding) || "secrets" in extra)
+        return report("one_secret_only");
+      if (
+        Object.keys(extra).length ||
+        binding !== deposit?.binding ||
+        typeof source !== "string" ||
+        (source !== "new" && source !== deposit?.secretId)
+      )
+        return report("deposit_invalid");
+    }
+    const enter = source === "new";
     return entries.request({
-      route: "deposit",
+      route,
       ticket,
       signal,
       report,
@@ -57,9 +89,11 @@ export function workerDeposits(options: {
       async prepare({ id, expires, check: active }) {
         function check() {
           active();
-          if (JSON.stringify(target) !== JSON.stringify(options.config?.()))
+          if (JSON.stringify(target) !== JSON.stringify(config?.()))
             throw new EntryError("target_changed");
         }
+        check();
+        const build = prepareBuild?.();
         const inspect = async () => {
           check();
           classes.require(target.tokenId, "cloudflare");
@@ -74,7 +108,7 @@ export function workerDeposits(options: {
           let name = "New value on this page";
           let revision = "";
           let value = "";
-          if (!enter) {
+          if (!enter && typeof source === "string") {
             classes.require(source, "deposit");
             const record = await api.readDetails(source);
             check();
@@ -91,21 +125,34 @@ export function workerDeposits(options: {
         };
 
         type Snapshot = Awaited<ReturnType<typeof inspect>>;
+        const initial = await inspect();
+        const hasBindings = initial.live.bindings.length > 0;
+        if (build) await build.verifyBuild(hasBindings);
+        check();
+        const plan = build?.plan(initial.live.canonical);
         const textFor = ({ name, live }: Snapshot) =>
           [
-            "AgentSecret Worker deposit",
-            "Source: " + name,
-            "Destination: " + target.binding + " (secret_text)",
+            "AgentSecret Worker " + route,
+            ...(plan
+              ? []
+              : [
+                  "Source: " + name,
+                  "Destination: " + deposit!.binding + " (secret_text)",
+                ]),
             "Cloudflare account: " + target.account,
             "Worker: " + target.worker,
-            "Environment: default (live)",
+            "Environment: " +
+              (plan ? deploy!.environment : "default") +
+              " (live)",
             "Version: " + live.version,
-            "Existing bindings:",
-            ...(live.bindings.length
-              ? live.bindings.map((b) => "  " + b.name + " (" + b.type + ")")
-              : ["  None"]),
-            "Other binding details are not shown.",
-            "Effect: Set this secret and deploy a new version immediately.",
+            ...(plan?.text ?? [
+              "Existing bindings:",
+              ...(live.bindings.length
+                ? live.bindings.map((b) => "  " + b.name + " (" + b.type + ")")
+                : ["  None"]),
+              "Other binding details are not shown.",
+              "Effect: Set this secret and deploy a new version immediately.",
+            ]),
             "Use: one time",
             "Expires: " + new Date(expires).toISOString(),
             "Request: " + id,
@@ -114,6 +161,7 @@ export function workerDeposits(options: {
         const salt = randomBytes(32);
         const freeze = (s: Snapshot) => {
           const text = textFor(s);
+          if (text.includes(s.token)) throw new Error("token_refused");
           // Even an inconsistent read with an unchanged revision cannot substitute a value.
           // Keep the salt private so the page cannot test guesses about a stored value.
           const fingerprint = createHash("sha256")
@@ -128,14 +176,20 @@ export function workerDeposits(options: {
           return { text, challenge, enter };
         };
 
-        const view = freeze(await inspect());
+        const view = freeze(initial);
         return {
           ...view,
           async store(entry, consume) {
+            if (build) await build.verifyBuild(hasBindings);
             const fresh = await inspect();
             if (freeze(fresh).challenge !== view.challenge)
               throw new Error("source_changed");
             check();
+            if (plan) {
+              const upload = plan.upload();
+              consume();
+              return fresh.worker.deploy(fresh.live, upload, check);
+            }
             if (entry === fresh.token) throw new Error("deposit_refused");
             consume();
             return {

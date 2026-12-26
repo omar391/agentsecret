@@ -21,8 +21,9 @@ import { secretAdder } from "./adder";
 import { proxied, SecretClasses } from "./classes";
 import { pageOrigin } from "./config";
 import { pendingEntries } from "./entry";
-import { workerDeposits } from "./deposit";
-import type { WorkerDeposit, WorkerTransport } from "./worker";
+import type { BuildVerifier } from "./deploy";
+import { workerActions } from "./deposit";
+import type { WorkerDeploy, WorkerDeposit, WorkerTransport } from "./worker";
 import { passkeyReader } from "./enrolment";
 import { GrantBook } from "./grants";
 import { AuditLog, Usage } from "./ledger";
@@ -50,6 +51,8 @@ export interface DaemonOptions {
   /** How requests reach Bitwarden. Tests replace it; otherwise Node's own fetch. */
   fetch?: Transport;
   workerDeposit?: () => WorkerDeposit | undefined;
+  workerDeploy?: () => WorkerDeploy | undefined;
+  verifyBuild?: BuildVerifier;
   workerTransport?: WorkerTransport;
   now?: () => number;
   /** Milliseconds on a clock that nobody can set. */
@@ -87,8 +90,11 @@ export function createDaemon(options: DaemonOptions): Daemon {
   };
   const api = new VaultApi({ ...access, fetch: options.fetch ?? vaultFetch });
   const entries = pendingEntries({ origin, now, tick: access.tick, passkey });
-  const deposit = workerDeposits({
-    config: options.workerDeposit,
+  const worker = workerActions({
+    deposit: options.workerDeposit,
+    deploy: options.workerDeploy,
+    verifyBuild: options.verifyBuild,
+    ownerUid: options.ownerUid,
     transport: options.workerTransport,
     entries,
     api,
@@ -201,7 +207,11 @@ export function createDaemon(options: DaemonOptions): Daemon {
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ) => {
-    if (input?.command === "worker.deposit") return deposit(input, signal);
+    if (
+      input?.command === "worker.deposit" ||
+      input?.command === "worker.deploy"
+    )
+      return worker(input, signal);
     if (input?.command === "secret.add") return addSecret(input, signal);
     if (
       typeof input?.command !== "string" ||
@@ -244,6 +254,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
         const input = JSON.parse(line);
         const controller = new AbortController();
         if (
+          input?.command === "worker.deploy" ||
           input?.command === "worker.deposit" ||
           input?.command === "secret.add"
         ) {
@@ -251,9 +262,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
             throw new Error(
               input.command === "secret.add"
                 ? "add_invalid"
-                : "deposit_invalid",
+                : input.command === "worker.deploy"
+                  ? "deploy_invalid"
+                  : "deposit_invalid",
             );
-          socket.setTimeout(input.command === "secret.add" ? 380_000 : 330_000);
+          socket.setTimeout(
+            input.command === "worker.deploy"
+              ? 400_000
+              : input.command === "secret.add"
+                ? 380_000
+                : 330_000,
+          );
           socket.once("close", () => controller.abort());
         }
         reply = { ok: await command(input, controller.signal) };

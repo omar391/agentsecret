@@ -1,6 +1,6 @@
 /** `agentsecret daemon ...`: the owner's side of the Mac daemon. */
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { add, callDaemon, deposit } from "./client";
+import { add, callDaemon, deploy, deposit } from "./client";
 export { add, callDaemon } from "./client";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ agentsecret daemon install --files <folder> --owner <account> [--bws-server <htt
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
 agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
 agentsecret daemon grant --name <name> --provider <anthropic|openai|openrouter> --secret <Bitwarden secret ID> --per-day <calls> --days <days>   # opens a request that you approve with Touch ID
+agentsecret daemon deploy --worker <name> --folder <absolute folder> --commit <full SHA>   # one built worker.js, approved with Touch ID
 agentsecret daemon deposit --worker <name> --binding <name> --mode live --source <new|Bitwarden secret ID>   # one secret, entered on the approval page or already cleared for deposit
 agentsecret daemon grants | revoke --name <name> | audit   # value-free`;
 
@@ -328,6 +329,8 @@ export async function runDaemonCommand(
           days: word,
         }),
       );
+    case "deploy":
+      return deploy(rest);
     case "deposit":
       return deposit(rest);
     case "grants":

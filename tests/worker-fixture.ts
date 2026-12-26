@@ -19,7 +19,7 @@ export const ok = (result: unknown) => ({
   body: JSON.stringify({ success: true, errors: [], result }),
 });
 
-export async function fixture(t: TestContext) {
+export async function fixture(t: TestContext, route = "deposit") {
   const r = await rig();
   t.after(() => r.close());
   const fake = fakeBitwarden({ secretId: SECRET_ID, names: ["test"] });
@@ -46,6 +46,8 @@ export async function fixture(t: TestContext) {
     live: version,
     percent: 100,
     status: 200,
+    secrets: [] as unknown,
+    post: async (_path: string) => ok(null),
     put: async () => ok({ name: "TARGET", type, text: value }),
     onRead: async () => {},
   };
@@ -54,7 +56,9 @@ export async function fixture(t: TestContext) {
   r.options.workerTransport = async (url, init) => {
     calls.push([url, init]);
     if (init.method === "PUT") return state.put();
+    if (init.method === "POST") return state.post(url.slice(base.length));
     if (state.status !== 200) return { status: state.status, body: echoed };
+    if (url === base + "/secrets") return ok(state.secrets);
     if (url === base + "/deployments")
       return ok({
         deployments: [
@@ -74,7 +78,7 @@ export async function fixture(t: TestContext) {
   r.options.workerDeposit = () => target;
   r.restart();
   const ticket = randomBytes(16).toString("hex");
-  const path = "/deposit/" + ticket;
+  const path = "/" + route + "/" + ticket;
   const headers = { host: new URL(r.origin).host, origin: r.origin };
   const get = (url: string) =>
     send(r.pagePort, url, { method: "GET", headers });

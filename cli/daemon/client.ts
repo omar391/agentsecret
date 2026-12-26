@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
+import { uuid } from "./worker";
 import { CONTROL_SOCKET } from "./paths";
 
 /** One request to the running daemon. Errors are its short codes. */
@@ -42,35 +43,67 @@ export function callDaemon(
 }
 
 export async function deposit(args: string[], socket = CONTROL_SOCKET) {
+  return workerCommand(args, socket, "deposit");
+}
+
+export async function deploy(args: string[], socket = CONTROL_SOCKET) {
+  return workerCommand(args, socket, "deploy");
+}
+
+async function workerCommand(
+  args: string[],
+  socket: string,
+  route: "deposit" | "deploy",
+) {
+  const deploying = route === "deploy";
+  const allowed = deploying
+    ? ["--worker", "--folder", "--commit"]
+    : ["--worker", "--binding", "--source", "--mode"];
+  const invalid = route + "_invalid";
   // Do not repeat unrecognized arguments. They might contain the value.
   const fields: Record<string, string> = {};
   for (let i = 0; i < args.length; i += 2) {
     const option = args[i]!;
     const word = args[i + 1];
-    if (
-      !["--worker", "--binding", "--source", "--mode"].includes(option) ||
-      !word ||
-      word.startsWith("-")
-    )
-      throw new Error("deposit_invalid");
+    if (!allowed.includes(option) || !word || word.startsWith("-"))
+      throw new Error(invalid);
     const key = option.slice(2);
-    if (Object.hasOwn(fields, key)) throw new Error("one_secret_only");
+    if (Object.hasOwn(fields, key))
+      throw new Error(deploying ? invalid : "one_secret_only");
     fields[key] = word;
   }
-  if (fields.mode !== "live") throw new Error("live_only");
-  if (!fields.worker || !fields.binding || !fields.source)
-    throw new Error("deposit_invalid");
+  if (!deploying && fields.mode !== "live") throw new Error("live_only");
+  if (Object.keys(fields).length !== allowed.length) throw new Error(invalid);
   const { page } = (await callDaemon("status", {}, socket)) as { page: string };
   const ticket = randomBytes(16).toString("hex");
-  console.error(
-    "Approve within five minutes at " + page + "/deposit/" + ticket,
-  );
+  if (!/^http:\/\/[a-f0-9]{32}\.localhost:\d{1,5}$/.test(page))
+    throw new Error(invalid);
   const result = await callDaemon(
-    "worker.deposit",
+    "worker." + route,
     { ...fields, ticket },
     socket,
-    340_000,
+    deploying ? 410_000 : 340_000,
+    undefined,
+    () =>
+      console.error(
+        "Approve within five minutes at " + page + "/" + route + "/" + ticket,
+      ),
   ).catch(() => "outcome_unknown");
+  if (deploying) {
+    const reply = result as { result?: unknown; versionId?: unknown };
+    if (reply?.result === "deployed" && uuid(reply.versionId))
+      return console.log(
+        JSON.stringify({ result: "deployed", versionId: reply.versionId }),
+      );
+    throw new Error(
+      typeof result === "string" &&
+        /^(deploy_invalid|deploy_disabled|deploy_refused|independent_build_unavailable|independent_build_mismatch|worker_busy|request_expired|passkey_changed|target_changed|no_passkey|cancelled)$/.test(
+          result,
+        )
+        ? result
+        : "outcome_unknown",
+    );
+  }
   if (result !== "stored") throw new Error(String(result));
   console.log(result);
 }

@@ -40,7 +40,8 @@ const enrol = async (view) => {
   $("say").textContent = "The passkey is stored. Go back to the admin install window.";
 };
 const adding = location.pathname.startsWith("/add/");
-const entry = adding || location.pathname.startsWith("/deposit/");
+const deploying = location.pathname.startsWith("/deploy/");
+const entry = adding || deploying || location.pathname.startsWith("/deposit/");
 const approve = async (view) => {
   let challenge = decode(view.challenge);
   const extra = {};
@@ -67,7 +68,7 @@ const approve = async (view) => {
 const fail = (error) => { $("say").textContent = "Not done: " + error.message; };
 call().then((view) => {
   const enrolling = location.pathname === "/enrol";
-  $("title").textContent = enrolling ? "Create the approval passkey" : adding ? "Store this new key?" : entry ? "Approve this live deposit?" : "Approve this grant?";
+  $("title").textContent = enrolling ? "Create the approval passkey" : adding ? "Store this new key?" : deploying ? "Deploy this Worker?" : entry ? "Approve this live deposit?" : "Approve this grant?";
   $("help").textContent = enrolling ? "Do this only while you run the AgentSecret admin install yourself, and only if the address above is the one that window printed." : "Read every line. Approve only if you asked for this.";
   if (view.text) { $("text").textContent = view.text; $("text").hidden = false; }
   const button = $("go");
@@ -142,7 +143,7 @@ export function createPage(options: {
     if (request.headers.host !== host)
       return json(403, { error: "host_refused" });
     const grantId = /^\/api\/grant\/([0-9a-f]{32})$/.exec(url)?.[1];
-    const ticket = /^\/api\/(add|deposit)\/([0-9a-f]{32})$/.exec(url);
+    const ticket = /^\/api\/(add|deposit|deploy)\/([0-9a-f]{32})$/.exec(url);
     let entry: ReturnType<PendingEntries["once"]> | undefined;
     let grantName: string | undefined;
     try {
@@ -154,7 +155,7 @@ export function createPage(options: {
           );
         if (
           url === "/enrol" ||
-          /^\/(?:grant|add|deposit)\/[0-9a-f]{32}$/.test(url)
+          /^\/(?:grant|add|deposit|deploy)\/[0-9a-f]{32}$/.test(url)
         )
           return send(200, "text/html", PAGE);
         if (url === "/page.js") return send(200, "text/javascript", SCRIPT);
