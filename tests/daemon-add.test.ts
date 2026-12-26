@@ -50,6 +50,17 @@ test("add opens a masked page, stores once and proposes a separate grant without
   assert.deepEqual(w.bws.names(), []);
   assert.equal(w.bws.secrets.length, 0);
   const browser = await entryPage(w.r, new URL(opened).pathname);
+  // A slip on the page is caught before Touch ID and keeps the request open.
+  for (const [typed, said] of [
+    [" ", /Enter the secret/],
+    ["short", /at least 8/],
+    ["not one word", /no spaces/],
+  ] as const) {
+    browser.nodes.value.value = typed;
+    await browser.nodes.go.onclick();
+    assert.match(browser.nodes.say.textContent, said);
+    assert.equal(browser.reply().result, undefined);
+  }
   browser.nodes.value.value = " \t" + VALUE + "\r\n ";
   await browser.nodes.go.onclick();
   const reply = browser.reply();

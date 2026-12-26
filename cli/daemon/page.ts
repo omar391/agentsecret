@@ -94,6 +94,13 @@ call().then((view) => {
   button.textContent = enrolling ? "Create passkey with Touch ID" : "Approve with Touch ID";
   button.hidden = false;
   button.onclick = async () => {
+    // Check before Touch ID. A refused submission would end the whole request.
+    const typed = $("value").value.trim();
+    if (view.enter && (adding ? !/^[\\x21-\\x7e]{8,}$/.test(typed) : !typed)) {
+      $("say").textContent = !typed ? "Enter the secret in the box first." : "This does not look like a whole key. It needs at least 8 characters and no spaces.";
+      return;
+    }
+    $("say").textContent = "";
     button.disabled = true;
     try {
       await (enrolling ? enrol(view) : approve(view));

@@ -200,6 +200,8 @@ test("the served page masks, freezes, signs and clears the entered value", async
   const { nodes, reply } = await entryPage(w.r, w.path);
   assert.equal(nodes.entry.hidden, false);
   const inner = value + "  with\tinner\nspaces";
+  await nodes.go.onclick();
+  assert.match(nodes.say.textContent, /Enter the secret/);
   nodes.value.value = " \r\n" + inner + "\t ";
   await nodes.go.onclick();
   assert.equal(nodes.say.textContent, "stored");
