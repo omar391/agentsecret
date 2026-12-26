@@ -117,7 +117,7 @@ export function secretAdder(options: {
           });
       },
       validate(value) {
-        // This key becomes a header. Sign and store exactly the same bytes.
+        // This key becomes a header. Reject any remaining whitespace.
         if (typeof value !== "string" || !/^[\x21-\x7e]{8,8192}$/.test(value))
           throw new EntryError("secret_value_unusable");
         return value;

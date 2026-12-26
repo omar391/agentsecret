@@ -50,7 +50,7 @@ test("add opens a masked page, stores once and proposes a separate grant without
   assert.deepEqual(w.bws.names(), []);
   assert.equal(w.bws.secrets.length, 0);
   const browser = await entryPage(w.r, new URL(opened).pathname);
-  browser.nodes.value.value = VALUE;
+  browser.nodes.value.value = " \t" + VALUE + "\r\n ";
   await browser.nodes.go.onclick();
   const reply = browser.reply();
   await cli;
@@ -75,6 +75,18 @@ test("add opens a masked page, stores once and proposes a separate grant without
   const audit = await w.r.daemon.command({ command: "audit" });
   assert.match(JSON.stringify(audit), /"secret_added","grant":"fresh"/);
   w.clean(said(), html.body, reply, audit, opened);
+});
+
+test("add rejects blank and oversized input even with padding", async (t) => {
+  const w = await world(t);
+  for (const input of [" \t\r\n", VALUE.padEnd(8193)]) {
+    const receipt = w.secretAdd();
+    const reply = await w.request(await w.sign(input));
+    assert.deepEqual(reply, { result: "secret_value_unusable" });
+    assert.equal(await receipt, "secret_value_unusable");
+    w.clean(reply);
+  }
+  assert.equal(w.bws.secrets.length, 0);
 });
 
 test("reject all terminal and socket value routes without echoing arguments", async (t) => {

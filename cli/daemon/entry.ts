@@ -122,9 +122,15 @@ export function pendingEntries(options: {
           view.enter !== Object.hasOwn(input, "value")
         )
           return { result: finish(invalid) };
-        const entry = view.enter ? action.validate(value) : "";
+        // Bind approval to the exact submission and count padding toward the limit.
+        const raw = view.enter ? value : "";
+        if (typeof raw !== "string" || Buffer.byteLength(raw) > 8192)
+          return {
+            result: finish(route === "add" ? "secret_value_unusable" : refused),
+          };
+        const entry = view.enter ? action.validate(raw.trim()) : "";
         const challenge = createHash("sha256")
-          .update(view.challenge + "\0" + entry)
+          .update(view.challenge + "\0" + raw)
           .digest("base64url");
         verifyAssertion(
           { credentialId, clientDataJSON, authenticatorData, signature },

@@ -197,15 +197,30 @@ test("the served page masks, freezes, signs and clears the entered value", async
     /type="password" autocomplete="off"/,
   );
   const page = await w.view();
-  const { nodes } = await entryPage(w.r, w.path);
+  const { nodes, reply } = await entryPage(w.r, w.path);
   assert.equal(nodes.entry.hidden, false);
-  nodes.value.value = value;
+  const inner = value + "  with\tinner\nspaces";
+  nodes.value.value = " \r\n" + inner + "\t ";
   await nodes.go.onclick();
   assert.equal(nodes.say.textContent, "stored");
   assert.equal(nodes.text.textContent, page.text);
   assert.equal(await receipt, "stored");
-  assert.equal(JSON.parse(w.writes()[0]![1].body!).text, value);
-  w.clean(nodes.say.textContent);
+  assert.equal(JSON.parse(w.writes()[0]![1].body!).text, inner);
+  w.clean(nodes.say.textContent, reply());
+});
+
+test("new deposits reject blank, oversized or re-padded signed input", async (t) => {
+  const w = await fixture(t);
+  for (const input of [" \t\r\n", value.padEnd(8192), value]) {
+    const receipt = w.start({ source: "new" });
+    const proof = await w.sign(input);
+    if (input === value) proof.value += " ";
+    const reply = await w.post(proof);
+    assert.deepEqual(reply, { result: "deposit_refused" });
+    assert.equal(await receipt, "deposit_refused");
+    w.clean(reply);
+  }
+  assert.equal(w.writes().length, 0);
 });
 
 for (const [reason, change] of Object.entries({
