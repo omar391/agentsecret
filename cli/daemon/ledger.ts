@@ -62,6 +62,8 @@ export interface AuditEvent {
     | "grant_approved"
     | "grant_refused"
     | "grant_revoked"
+    | "secret_updated"
+    | "update_refused"
     | "secret_added"
     | "secret_refused"
     | "ai_call"

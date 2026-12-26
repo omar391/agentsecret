@@ -1,5 +1,5 @@
 /**
- * The daemon's one write to Bitwarden: store a new provider key that its owner typed.
+ * Store a new provider key that its owner typed.
  *
  * It only creates: the secret, and the `agentsecret` project when the account has none. It never
  * reads a value back to the caller, never changes or deletes anything, and answers with the new ID

@@ -1,12 +1,12 @@
 # The Mac daemon
 
-A small background service that lets programs on your Mac use AI keys without ever holding them. It runs as its own hidden user, `_agentsecret`. It keeps keys in Bitwarden Secrets Manager, adds them to requests itself, and allows only what you approved with Touch ID.
+The Mac daemon lets programs use proxied AI keys without ever holding them. With a separate grant, programs can replace the value of an existing Bitwarden secret. It runs as its own hidden user, `_agentsecret`. It keeps keys in Bitwarden Secrets Manager, adds them to requests itself, and allows only what you approved with Touch ID.
 
 It supports Macs with Apple silicon. Sign-in sessions are not part of it yet.
 
 ## How it works
 
-- **Grants.** A program asks; you read the exact text on the daemon's own page and approve with Touch ID. The signature covers the secret, provider, allowed calls, daily limit and end date. The daemon checks it again whenever it uses the grant.
+- **Grants.** A program asks; you read the exact text on the daemon's own page and approve with Touch ID. The signature covers the secret, allowed operation, daily limit and end date. Proxy grants also pin the provider and paths. Update grants pin the starting revision. The daemon checks it again whenever it uses the grant.
 - **AI proxy.** Programs use `http://127.0.0.1:47641` as the base URL and a local token as the API key. Replies stream through as they arrive.
 - **The page's address** is a random name such as `http://3f…c1.localhost:47640`. Root picks it at install, so no program can prepare that address beforehand by leaving a script or cache in your browser. If the ports were ever free, or an update has to free them, the update gives the page a new address and you create a new passkey. If launchd could not get a port at a start, the daemon stays down until you run `daemon update`.
 - **Ports.** launchd owns both ports and the control socket and keeps them open while the daemon restarts.
@@ -111,7 +111,7 @@ Add a new key with one command:
 agentsecret daemon add --name openai-main --provider openai --per-day 500 --days 30
 ```
 
-It asks for the key without showing it, stores it in Bitwarden as a secret called `openai-main`, and opens the usual request to approve with Touch ID. If you do not approve in time, the secret stays in Bitwarden and the command prints the `daemon grant` line that asks again. The daemon can only create: it cannot show, change or delete a secret, and it takes three new keys a minute.
+It asks for the key without showing it, stores it in Bitwarden as a secret called `openai-main`, and opens the usual request to approve with Touch ID. If you do not approve in time, the secret stays in Bitwarden and the command prints the `daemon grant` line that asks again. The daemon can create secrets and replace values under an update grant. It cannot show or delete a secret. It takes three new keys a minute.
 
 For a key that is already in Bitwarden:
 
@@ -129,11 +129,30 @@ The daemon rereads a key every 10 minutes. If that fails, it keeps the key it ha
 
 Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value. It can also use up the ten requests a minute, so that your own request has to wait. The audit log shows requests that got as far as a page to approve.
 
+### Replace a stored value
+
+Create the secret in Bitwarden first, in a single project the machine account may write. A placeholder is enough. Use a separate secret from your AI keys.
+
+```sh
+agentsecret daemon grant-update --name yt-token --secret <id> --per-day 10 --days 90
+printf %s "$NEW" | agentsecret daemon update-secret --name yt-token
+```
+
+Approve the first command with Touch ID. Run the second whenever you need to store a replacement, for example a rotated refresh token. Without a pipe the terminal prompts without echo. Piped input keeps spaces and newlines. Supply 1 to 8,192 bytes of UTF-8 without NUL. Never pass the value as an argument.
+
+**Any program on your account can now substitute its own value.** A hostile program could break your refresh token or send future uploads to its account. It cannot retrieve the stored value. The grant creates no local token. The maximum is 10 attempts a day for 90 days. For a single attempt use `--per-day 1 --days 1`. Failed comparisons and retries count too. Revoke with `daemon revoke --name yt-token`.
+
+The daemon reads the record fresh and preserves the name, note and project. It allows one update at a time and ten full reads per minute, including failures and read-backs. Success returns `updated: true` and `previousKept`. Before writing, it checks whether Bitwarden history contains the value about to be replaced. History can be off, unreadable or missing that value even when enabled. In those cases `previousKept` is false. Check the web vault for recovery. The daemon keeps no backup.
+
+A change outside this grant stops it with `secret_changed_elsewhere`. Check the secret, revoke the old grant and request a new one. Bitwarden has no conditional write, so a change between the read and the write can still be overwritten. After `save_outcome_unknown`, retry with the same value. The daemon checks for a late write using a keyed digest and reads back every attempted write. If the replacement already arrived, it avoids a second write.
+
 ### Secret classes
 
-Adding an AI key or approving its first proxy grant permanently marks that Bitwarden ID as `proxy`. A request alone claims nothing. An `open` secret cannot become a proxy key, and a proxy key cannot become open. Use a new secret if you need a different class. Revocation, expiry and restarts leave the class in place.
+Adding an AI key or approving its first proxy grant permanently marks that Bitwarden ID as `proxy`. A request alone claims nothing. Approving an update marks the ID as `open`. An `open` secret cannot become a proxy key, and a proxy key cannot become open. Use a new secret if you need a different class. Revocation, expiry and restarts leave the class in place.
 
-Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file.
+Updating a proxy key could redirect your prompts to someone else's account. As a second check, updates refuse current and replacement values containing a standalone `sk-` prefix followed by at least 16 letters, digits, underscores or hyphens, even inside JSON. Other key shapes can pass this check.
+
+Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file and drops update grants the next time it saves grants.
 
 ### Proxy settings on your Mac
 

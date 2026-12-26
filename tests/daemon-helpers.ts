@@ -168,7 +168,7 @@ export async function listen(
 }
 
 /** Stands in for bws: knows two secrets, counts its runs, and complains with the token on stderr. */
-export function fakeBws(folder: string): string {
+export function fakeBws(folder: string, token = VAULT_TOKEN): string {
   const file = join(folder, "bws");
   writeFileSync(
     file,
@@ -178,7 +178,7 @@ mkdir "${folder}/bws-busy" 2>/dev/null || echo overlap >> "${folder}/bws-overlap
 echo "$TMPDIR" > "${folder}/bws-tmpdir"
 trap 'rmdir "${folder}/bws-busy" 2>/dev/null' EXIT
 [ -e "${folder}/bws-slow" ] && sleep 0.3
-if [ "$BWS_ACCESS_TOKEN" != "${VAULT_TOKEN}" ]; then echo "bad token $BWS_ACCESS_TOKEN" >&2; exit 1; fi
+if [ "$BWS_ACCESS_TOKEN" != "${token}" ]; then echo "bad token $BWS_ACCESS_TOKEN" >&2; exit 1; fi
 [ -e "${folder}/bws-broken" ] && { echo "server said no to $BWS_ACCESS_TOKEN" >&2; exit 1; }
 case "$1 $2 $3" in
   "secret get ${SECRET_ID}") printf '{"id":"${SECRET_ID}","key":"OPENAI_KEY","value":"${KEY}","projectId":"p"}' ;;

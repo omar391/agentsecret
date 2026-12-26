@@ -90,7 +90,6 @@ export class VaultApi {
           throw new Error("vault_reply_invalid");
         throw new Error("vault_unavailable");
       }
-      openValue(secret.value);
       return await use(secret, session, transport);
     } finally {
       this.#busy = false;

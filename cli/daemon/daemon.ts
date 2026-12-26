@@ -26,6 +26,7 @@ import { AuditLog, Usage } from "./ledger";
 import { createPage } from "./page";
 import { aiKeyKind, PROVIDERS, type Provider } from "./providers";
 import { createProxy } from "./proxy";
+import { secretUpdater, updateKind } from "./secret-update";
 import { VaultApi } from "./vault-api";
 import { BwsVault, type Vault } from "./vault";
 
@@ -113,7 +114,10 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const grants: GrantBook = new GrantBook({
     file: join(stateDir, "grants.json"),
     origin,
-    kinds: { "ai-key": aiKeyKind(providers, vault, classes) },
+    kinds: {
+      "ai-key": aiKeyKind(providers, vault, classes),
+      update: updateKind(api, classes),
+    },
     passkey,
     now,
     changed: () => syncTokens(),
@@ -153,6 +157,15 @@ export function createDaemon(options: DaemonOptions): Daemon {
         page: origin,
       }),
       "secret.add": addSecret,
+      "secret.update": secretUpdater({
+        api,
+        grants,
+        classes,
+        usage,
+        audit,
+        tokenKey,
+        file: join(stateDir, "updates.json"),
+      }),
       "grant.propose": async (input) => {
         const { id, name, text } = await grants.propose(input);
         audit.write({ event: "grant_requested", grant: name });

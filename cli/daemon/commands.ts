@@ -4,6 +4,7 @@ import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { readSecretPipe } from "../secret-io";
 import {
   Admin,
   checkFree,
@@ -27,6 +28,8 @@ agentsecret daemon install --files <folder> --owner <account> [--bws-server <htt
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
 agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
 agentsecret daemon grant --name <name> --provider <anthropic|openai|openrouter> --secret <Bitwarden secret ID> --per-day <calls> --days <days>   # opens a request that you approve with Touch ID
+agentsecret daemon grant-update --name <name> --secret <Bitwarden secret ID> --per-day <1-10> --days <1-90>   # approve replacing one existing value with Touch ID
+agentsecret daemon update-secret --name <name>   # read the replacement from stdin or a hidden terminal prompt
 agentsecret daemon grants | revoke --name <name> | audit   # value-free`;
 
 const MACHINE_TOKEN = /^0\.[0-9a-f-]{36}\.[A-Za-z0-9]+:[A-Za-z0-9+/]+={0,2}$/;
@@ -261,13 +264,17 @@ export function proxyWarning(env: NodeJS.ProcessEnv): string | undefined {
   return `Warning: ${proxies.join(" and ")} may send your local token and request to a proxy. Set NO_PROXY and no_proxy to 127.0.0.1,localhost.`;
 }
 
-async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
-  const warning = proxyWarning(process.env);
+async function grant(
+  values: Values,
+  socket = CONTROL_SOCKET,
+  kind: "ai-key" | "update" = "ai-key",
+): Promise<void> {
+  const warning = kind === "ai-key" && proxyWarning(process.env);
   if (warning) console.error(warning);
   const { name, provider, secret } = values;
   const request = {
     name,
-    kind: "ai-key",
+    kind,
     fields: { provider, secretId: secret },
     perDay: Number(values["per-day"]),
     days: Number(values.days),
@@ -289,6 +296,7 @@ async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
     };
     if (state === "approved") break;
   }
+  if (kind === "update") return console.log("Approved.");
   console.log(
     `Approved. Base URL: http://127.0.0.1:${PROXY_PORT}  API key: the content of ${ROOT}/client/${name}`,
   );
@@ -347,9 +355,18 @@ export async function add(
   }
 }
 
+const UPDATE_HELP: Record<string, string> = {
+  secret_changed_elsewhere:
+    "The secret changed outside this grant. Check it in Bitwarden and request a new grant with daemon grant-update.",
+  save_outcome_unknown:
+    "Bitwarden may have saved the replacement. Retry with exactly the same value.",
+};
+
 export async function runDaemonCommand(
   args: string[],
   readHidden: () => Promise<string>,
+  socket = CONTROL_SOCKET,
+  input: NodeJS.ReadableStream & { isTTY?: boolean } = process.stdin,
 ): Promise<void> {
   const [action, ...rest] = args;
   const flag = { type: "boolean" } as const,
@@ -414,6 +431,38 @@ export async function runDaemonCommand(
           days: word,
         }),
       );
+    case "grant-update":
+      return grant(
+        parse({ name: word, secret: word, "per-day": word, days: word }),
+        socket,
+        "update",
+      );
+    case "update-secret": {
+      let name;
+      try {
+        ({ name } = parse({ name: word }));
+      } catch {
+        // parseArgs repeats a positional argument, which might be the replacement.
+        throw new Error(
+          "Usage: agentsecret daemon update-secret --name <name>",
+        );
+      }
+      if (!name) throw new Error("name_invalid");
+      const value = input.isTTY
+        ? await readHidden()
+        : await readSecretPipe(input, { exact: true }).catch(() => {
+            throw new Error("secret_value_unusable");
+          });
+      try {
+        return show(
+          await callDaemon("secret.update", { name, value }, socket, 65_000),
+        );
+      } catch (error) {
+        const help = UPDATE_HELP[(error as Error).message];
+        if (help) console.error(help);
+        throw error;
+      }
+    }
     case "grants":
       parse({});
       return show(await callDaemon("grant.list"));

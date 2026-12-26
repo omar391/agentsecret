@@ -136,7 +136,9 @@ over HTTP with DPoP. A ready-to-use agent skill ships in
 
 On Macs with Apple silicon, `agentsecret daemon` runs a separate local service that
 adds AI keys to requests under grants approved with Touch ID, so programs never
-hold the key. `daemon setup` installs it and `daemon add` stores a new key. See
+hold the proxied key. `daemon setup` installs it and `daemon add` stores a new key.
+For a separate Bitwarden secret, `daemon grant-update` lets you approve unattended
+value changes with `daemon update-secret`. See
 [docs/mac-daemon.md](docs/mac-daemon.md).
 
 ## Rust supervisor

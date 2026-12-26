@@ -1,9 +1,9 @@
 /** The approval page: shows the exact text, asks for the passkey, and reports the result. */
 import type { RequestListener } from "node:http";
 import { enrolmentWindow, offerPasskey } from "./enrolment";
-import type { GrantBook } from "./grants";
+import { grantChallenge, type GrantBook } from "./grants";
 import type { AuditLog } from "./ledger";
-import { challengeFor, verifyCreation, type Passkey } from "./passkey";
+import { verifyCreation, type Passkey } from "./passkey";
 
 const MAX_BODY_BYTES = 20_000;
 
@@ -106,10 +106,10 @@ export function createPage(options: {
             challenge: enrolmentWindow(configDir, now()).challenge,
           });
         if (grantId) {
-          const { id, text } = grants.proposal(grantId);
+          const proposal = grants.proposal(grantId);
           return json(200, {
-            text,
-            challenge: challengeFor(id, text),
+            text: proposal.text,
+            challenge: grantChallenge(proposal),
             credentialId: passkey()?.credentialId,
           });
         }
