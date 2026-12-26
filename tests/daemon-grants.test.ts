@@ -496,7 +496,7 @@ test("upgrade verifies a 3.2.0 signature and protects IDs before any grant filte
   for (const id of [SECRET_ID, ...ids]) classes.require(id, "proxy");
 });
 
-test("attack: a damaged class file stops startup and a conflicting class stops proxy use", async (t) => {
+test("attack: a damaged class file stops startup, but 3.2.0 AI grants override open on every restart", async (t) => {
   const r = await rig();
   t.after(() => r.close());
   const token = await granted(r);
@@ -511,14 +511,15 @@ test("attack: a damaged class file stops startup and a conflicting class stops p
     writeFileSync(file, bad);
     assert.throws(r.restart, /classes_file_damaged/);
   }
-  writeFileSync(file, JSON.stringify({ [SECRET_ID]: "open" }));
-  r.restart();
-  await assert.rejects(propose(r, { name: "other" }), /secret_class_conflict/);
-  const result = await send(r.proxyPort, "/v1/chat/completions", {
-    headers: { "x-api-key": token },
-  });
-  assert.equal(JSON.parse(result.body).error.type, "secret_class_conflict");
-  assert.equal(r.seen.length, 0);
+  for (const claims of [{}, { [SECRET_ID]: "open" }]) {
+    writeFileSync(file, JSON.stringify(claims));
+    r.restart();
+    new SecretClasses(r.options.stateDir).require(SECRET_ID, "proxy");
+    const result = await send(r.proxyPort, "/v1/chat/completions", {
+      headers: { "x-api-key": token },
+    });
+    assert.equal(result.status, 200);
+  }
 });
 
 test("attack: only the first signed approval claims a class, through revocation, expiry and restart", async (t) => {
@@ -591,5 +592,31 @@ test("a failed grant save leaves only the class claim", async (t) => {
     ),
   );
   assert.deepEqual(r.daemon.grants.list(), []);
-  new SecretClasses(r.options.stateDir).require(SECRET_ID, "proxy");
+  const file = join(r.options.stateDir, "secret-classes.json");
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    [SECRET_ID]: "proxy",
+  });
+  assert.throws(r.restart, /classes_file_damaged/);
+});
+
+test("large class files still absorb unverifiable AI grants before filtering", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const { stateDir } = r.options;
+  const claims = Object.fromEntries(
+    Array.from({ length: 6000 }, (_, i) => [
+      i.toString(16).padStart(8, "0") + SECRET_ID.slice(8),
+      "open",
+    ]),
+  );
+  writeFileSync(join(stateDir, "secret-classes.json"), JSON.stringify(claims));
+  writeFileSync(
+    join(stateDir, "grants.json"),
+    JSON.stringify([{ ...REQUEST, revoked: true }]),
+  );
+  r.restart();
+  const classes = new SecretClasses(stateDir);
+  classes.require(SECRET_ID, "proxy");
+  classes.require(Object.keys(claims)[0]!, "open");
+  assert.deepEqual(r.daemon.grants.list(), []);
 });

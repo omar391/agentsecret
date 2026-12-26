@@ -110,6 +110,15 @@ export class AuditLog {
     });
   }
 
+  /** Logging must not change the outcome of an operation already decided. */
+  tryWrite(event: AuditEvent): void {
+    try {
+      this.write(event);
+    } catch {
+      // Preserve the original receipt or error.
+    }
+  }
+
   recent(count = 200): unknown[] {
     if (!existsSync(this.file)) return [];
     return readFileSync(this.file, "utf8")

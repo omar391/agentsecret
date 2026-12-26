@@ -120,9 +120,21 @@ export function createDaemon(options: DaemonOptions): Daemon {
     },
     passkey,
     now,
-    changed: () => syncTokens(),
+    changed: () => {
+      syncTokens();
+      updater.prune();
+    },
   });
   syncTokens();
+  const updater = secretUpdater({
+    api,
+    grants,
+    classes,
+    usage,
+    audit,
+    tokenKey,
+    file: join(stateDir, "updates.json"),
+  });
 
   const digest = (text: string) => createHash("sha256").update(text).digest();
   const grantFor = (token: string) => {
@@ -157,15 +169,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
         page: origin,
       }),
       "secret.add": addSecret,
-      "secret.update": secretUpdater({
-        api,
-        grants,
-        classes,
-        usage,
-        audit,
-        tokenKey,
-        file: join(stateDir, "updates.json"),
-      }),
+      "secret.update": updater.update,
       "grant.propose": async (input) => {
         const { id, name, text } = await grants.propose(input);
         audit.write({ event: "grant_requested", grant: name });

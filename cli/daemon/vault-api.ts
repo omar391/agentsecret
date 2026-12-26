@@ -17,8 +17,21 @@ export function openValue(value: unknown): string {
     Buffer.from(value).toString() !== value
   )
     throw new Error("secret_value_unusable");
-  if (/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/.test(value))
-    throw new Error("secret_looks_like_ai_key");
+  const key = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/;
+  if (key.test(value)) throw new Error("secret_looks_like_ai_key");
+  // JSON escapes can hide a prefix or its boundary. Walk without recursion.
+  const pending: unknown[] = [];
+  try {
+    pending.push(JSON.parse(value));
+  } catch {
+    return value;
+  }
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === "string" && key.test(item))
+      throw new Error("secret_looks_like_ai_key");
+    if (item && typeof item === "object") pending.push(...Object.values(item));
+  }
   return value;
 }
 

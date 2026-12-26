@@ -15,6 +15,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   openSync,
   readFileSync,
   renameSync,
@@ -22,14 +23,14 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { checkCode, type Passkey } from "./passkey";
 
 const WINDOW_MS = 10 * 60_000;
 const MAX_FILE_BYTES = 256 * 1024;
 
 /** Read a small JSON file without following a link. Missing or damaged files read as null. */
-export function readJson(file: string): unknown {
+export function readJson(file: string, maxBytes = MAX_FILE_BYTES): unknown {
   let fd: number;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -38,7 +39,7 @@ export function readJson(file: string): unknown {
   }
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES) return null;
+    if (!info.isFile() || info.size > maxBytes) return null;
     return JSON.parse(readFileSync(fd, "utf8"));
   } catch {
     return null;
@@ -48,11 +49,28 @@ export function readJson(file: string): unknown {
 }
 
 /** Replace a file in one step, so a reader never sees half of it. */
-export function writeJson(file: string, value: unknown, mode = 0o600): void {
+export function writeJson(
+  file: string,
+  value: unknown,
+  mode = 0o600,
+  durable = false,
+): void {
   const next = `${file}.${randomBytes(6).toString("hex")}.new`;
   try {
-    writeFileSync(next, JSON.stringify(value), { mode, flag: "wx" });
+    writeFileSync(next, JSON.stringify(value), {
+      mode,
+      flag: "wx",
+      flush: durable,
+    });
     renameSync(next, file);
+    if (durable) {
+      const folder = openSync(dirname(file), constants.O_RDONLY);
+      try {
+        fsyncSync(folder);
+      } finally {
+        closeSync(folder);
+      }
+    }
   } catch (error) {
     rmSync(next, { force: true });
     throw error;

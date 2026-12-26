@@ -54,7 +54,7 @@ export function updateKind(
       "Any program running as you can store a value of its own choice, without asking again.",
       "Stops if anyone else changes the secret.",
       fields.oldKept
-        ? "Old value: kept in Bitwarden's history"
+        ? "Old value: in Bitwarden's history now. 10 later changes can remove it"
         : "Old value: may be lost for good",
     ],
   };
@@ -69,7 +69,7 @@ interface UpdateState {
 
 function loadUpdates(file: string): Record<string, UpdateState> {
   if (!lstatSync(file, { throwIfNoEntry: false })) return {};
-  const saved = readJson(file);
+  const saved = readJson(file, 16 * 1024 * 1024);
   if (
     !saved ||
     typeof saved !== "object" ||
@@ -99,6 +99,19 @@ export function secretUpdater(options: {
 }) {
   const { api, grants, classes, usage, audit, file } = options;
   let updates = loadUpdates(file);
+  function prune() {
+    const live = new Set(
+      grants
+        .list()
+        .filter((g) => g.kind === "update")
+        .map((g) => g.id),
+    );
+    const dead = Object.keys(updates).filter((id) => !live.has(id));
+    if (!dead.length) return;
+    for (const id of dead) delete updates[id];
+    writeJson(file, updates);
+  }
+  prune();
   let busy = false;
   const key = createHmac("sha256", options.tokenKey)
     .update("agentsecret-update-v1")
@@ -187,7 +200,7 @@ export function secretUpdater(options: {
     );
   }
 
-  return async (input: Record<string, unknown>) => {
+  async function update(input: Record<string, unknown>) {
     let grant: string | undefined;
     try {
       if (busy) throw new Error("vault_busy");
@@ -199,7 +212,7 @@ export function secretUpdater(options: {
         if (!live) throw new Error("grant_unknown");
         grant = live.name;
         const result = await replace(live, input);
-        audit.write({ event: "secret_updated", grant });
+        audit.tryWrite({ event: "secret_updated", grant });
         return result;
       } finally {
         busy = false;
@@ -209,8 +222,9 @@ export function secretUpdater(options: {
       const reason = /^[a-z_]{1,40}$/.test(message)
         ? message
         : "vault_unavailable";
-      audit.write({ event: "update_refused", grant, reason });
+      audit.tryWrite({ event: "update_refused", grant, reason });
       throw new Error(reason);
     }
-  };
+  }
+  return { update, prune };
 }

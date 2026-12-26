@@ -86,8 +86,10 @@ export function fakeBitwarden({
         note: decrypt(input.note, key),
       },
     });
-    if (history)
+    if (history) {
       secret.versions.push({ secretId: secret.id, value: secret.value });
+      if (secret.versions.length > 10) secret.versions.shift();
+    }
   }
   const state = {
     projects: names.map(project),

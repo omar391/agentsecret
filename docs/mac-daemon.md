@@ -140,11 +140,11 @@ printf %s "$NEW" | agentsecret daemon update-secret --name yt-token
 
 Approve the first command with Touch ID. Run the second whenever you need to store a replacement, for example a rotated refresh token. Without a pipe the terminal prompts without echo. Piped input keeps spaces and newlines. Supply 1 to 8,192 bytes of UTF-8 without NUL. Never pass the value as an argument.
 
-**Any program on your account can now substitute its own value.** A hostile program could break your refresh token or send future uploads to its account. It cannot retrieve the stored value. The grant creates no local token. The maximum is 10 attempts a day for 90 days. For a single attempt use `--per-day 1 --days 1`. Failed comparisons and retries count too. Revoke with `daemon revoke --name yt-token`.
+**Any program on your account can now substitute its own value.** A hostile program could break your refresh token or send future uploads to its account. It cannot retrieve the stored value. The grant creates no local token. The maximum is 10 attempts a day for 90 days. For one-time work use `--per-day 2 --days 1` so you can retry once. Failed comparisons and retries count too. Revoke with `daemon revoke --name yt-token`.
 
-The daemon reads the record fresh and preserves the name, note and project. It allows one update at a time and ten full reads per minute, including failures and read-backs. Success returns `updated: true` and `previousKept`. Before writing, it checks whether Bitwarden history contains the value about to be replaced. History can be off, unreadable or missing that value even when enabled. In those cases `previousKept` is false. Check the web vault for recovery. The daemon keeps no backup.
+The daemon reads the record fresh and preserves the name, note and project. It allows one update at a time and ten full reads per minute, including failures and read-backs. Success returns `updated: true` and `previousKept`. Before writing, it checks whether Bitwarden history contains the value about to be replaced. The approval page says “Old value: in Bitwarden's history now. 10 later changes can remove it”. Bitwarden keeps only the last 10 versions. A true `previousKept` applies only at the moment of the check. A retry can repeat the original receipt. History can be off, unreadable or missing that value even when enabled. In those cases `previousKept` is false. Check the web vault for recovery. The daemon keeps no backup.
 
-A change outside this grant stops it with `secret_changed_elsewhere`. Check the secret, revoke the old grant and request a new one. Bitwarden has no conditional write, so a change between the read and the write can still be overwritten. After `save_outcome_unknown`, retry with the same value. The daemon checks for a late write using a keyed digest and reads back every attempted write. If the replacement already arrived, it avoids a second write.
+A change outside this grant stops it with `secret_changed_elsewhere`. Check the secret, revoke the old grant and request a new one. Bitwarden has no conditional write, so a change between the read and the write can still be overwritten. After `save_outcome_unknown`, retry with the same value. The daemon checks for a late write using a keyed digest and reads back every attempted write. If the replacement already arrived, it avoids a second write. In that case it can also accept a revision where someone else changed only the name, note or project.
 
 ### Secret classes
 
@@ -152,7 +152,7 @@ Adding an AI key or approving its first proxy grant permanently marks that Bitwa
 
 Updating a proxy key could redirect your prompts to someone else's account. As a second check, updates refuse current and replacement values containing a standalone `sk-` prefix followed by at least 16 letters, digits, underscores or hyphens, even inside JSON. Other key shapes can pass this check.
 
-Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file and drops update grants the next time it saves grants.
+Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file and drops update grants the next time it saves grants. On every start the daemon marks all stored AI grants as proxy keys, even if previously open. A key added or granted under 3.2.0 whose grant is no longer stored can remain unmarked. Keep those keys separate from open secrets.
 
 ### Proxy settings on your Mac
 

@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+import { AuditLog } from "../cli/daemon/ledger";
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -124,7 +126,7 @@ test("the signed update page, caps, token isolation and revision survive a resta
       `Secret: "youtube-oauth" (${SECRET_ID})`,
       "Any program running as you can store a value of its own choice, without asking again.",
       "Stops if anyone else changes the secret.",
-      "Old value: kept in Bitwarden's history",
+      "Old value: in Bitwarden's history now. 10 later changes can remove it",
       "Daily limit: 10 calls",
       "Expires: " + new Date(r.clock.value + 90 * 86400000).toISOString(),
       "Request: " + g.id,
@@ -451,4 +453,102 @@ test("a vault outage before the comparison counts and leaves the record alone", 
   await assert.rejects(update(), /^Error: vault_unavailable$/);
   await assert.rejects(update(), /^Error: daily_limit_reached$/);
   assert.equal(puts(), 0);
+});
+
+test("even a correctly derived update token is refused by the proxy", async (t) => {
+  const { r, allow } = await world(t);
+  const key = Buffer.alloc(32, 42);
+  writeFileSync(join(r.options.stateDir, "local-token-key"), key);
+  r.restart();
+  await allow();
+  const token = createHmac("sha256", key)
+    .update(r.daemon.grants.active(NAME).id)
+    .digest("hex");
+  const result = await send(r.proxyPort, "/v1/chat/completions", {
+    headers: { "x-api-key": "aslocal-" + token },
+  });
+  assert.equal(JSON.parse(result.body).error.type, "token_refused");
+});
+
+test("Bitwarden forgets the old version on the tenth subsequent change", async (t) => {
+  const { fake, record, allow, update } = await world(t);
+  const oldest = record.versions[0];
+  await allow();
+  assert.deepEqual(await update(), success());
+  for (let i = 2; i <= 9; i++) fake.edit(record, String(i));
+  assert.ok(record.versions.includes(oldest));
+  fake.edit(record, "10");
+  assert.equal(record.versions.length, 10);
+  assert.ok(!record.versions.includes(oldest));
+});
+
+test("audit failure cannot change either update outcome", async (t) => {
+  const { allow, update, record } = await world(t);
+  await allow();
+  t.mock.method(AuditLog.prototype, "write", () => {
+    throw new Error("offline");
+  });
+  assert.deepEqual(await update(), success());
+  assert.equal(record.plain.value, NEW);
+  await assert.rejects(update(KEY), /^Error: secret_looks_like_ai_key$/);
+});
+
+test("JSON escapes cannot hide AI keys in string leaves", async (t) => {
+  const { allow, update, puts } = await world(t);
+  await allow();
+  for (const value of [
+    JSON.stringify({ nested: ["\n" + KEY] }),
+    JSON.stringify(KEY).replace("s", "\\u0073"),
+  ])
+    await assert.rejects(update(value), /secret_looks_like_ai_key/);
+  assert.equal(puts(), 0);
+});
+
+test("update state drops dead grants without dropping live revisions", async (t) => {
+  const { r, allow, update, state } = await world(t);
+  await allow();
+  await update();
+  const saved = state();
+  const file = join(r.options.stateDir, "updates.json");
+  r.restart();
+  assert.deepEqual(state(), saved);
+  r.daemon.grants.revoke(NAME);
+  r.restart();
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {});
+});
+
+test("a PUT timeout after delivery leaves read-back a fresh deadline", async (t) => {
+  const { fake, allow, update, intercept } = await world(t);
+  await allow();
+  const real: Transport = fake.fetch;
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms: number) =>
+    ms === 35000 ? deadline.signal : new AbortController().signal,
+  );
+  intercept(async (url, init) => {
+    init.signal?.throwIfAborted();
+    const reply = await real(url, init);
+    if (init.method === "PUT") {
+      deadline.abort();
+      init.signal!.throwIfAborted();
+    }
+    return reply;
+  });
+  assert.deepEqual(await update(), success());
+  assert.ok(deadline.signal.aborted);
+});
+
+test("a 404 with an outside edit leaves the outcome unknown", async (t) => {
+  const { fake, record, allow, update, state, intercept } = await world(t, {
+    refuse: "update",
+    status: 404,
+  });
+  await allow();
+  const real: Transport = fake.fetch;
+  intercept(async (url, init) => {
+    if (init.method === "PUT") fake.edit(record, "outside");
+    return real(url, init);
+  });
+  await assert.rejects(update(), /save_outcome_unknown/);
+  assert.ok(state().pending);
 });

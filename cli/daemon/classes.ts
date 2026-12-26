@@ -13,8 +13,10 @@ export class SecretClasses {
 
   constructor(stateDir: string) {
     this.#file = join(stateDir, "secret-classes.json");
-    if (lstatSync(this.#file, { throwIfNoEntry: false })) {
-      const saved = readJson(this.#file);
+    const missing = !lstatSync(this.#file, { throwIfNoEntry: false });
+    let changed = missing;
+    if (!missing) {
+      const saved = readJson(this.#file, 16 * 1024 * 1024);
       if (
         !saved ||
         typeof saved !== "object" ||
@@ -26,9 +28,9 @@ export class SecretClasses {
       )
         throw new Error("classes_file_damaged");
       this.#claims = saved as Record<string, Class>;
-      return;
     }
-    // Upgrade before GrantBook discards unverifiable records. A missing
+    // 3.2.0 ignores classes and can approve AI keys during a downgrade.
+    // Reconcile before GrantBook discards unverifiable records. A missing
     // class file always puts every previously granted ID on the safer side.
     const file = join(stateDir, "grants.json");
     if (lstatSync(file, { throwIfNoEntry: false })) {
@@ -36,11 +38,18 @@ export class SecretClasses {
       if (!Array.isArray(stored)) throw new Error("classes_file_damaged");
       for (const grant of stored) {
         const id = grant?.fields?.secretId;
-        if (typeof id === "string" && SECRET_ID.test(id))
+        if (!missing && grant?.kind !== "ai-key") continue;
+        if (
+          typeof id === "string" &&
+          SECRET_ID.test(id) &&
+          this.#claims[id] !== "proxy"
+        ) {
           this.#claims[id] = "proxy";
+          changed = true;
+        }
       }
     }
-    writeJson(this.#file, this.#claims);
+    if (changed) writeJson(this.#file, this.#claims, 0o600, true);
   }
 
   check(id: unknown, wanted: Class): string {
@@ -55,7 +64,7 @@ export class SecretClasses {
     this.check(id, wanted);
     if (this.#claims[id]) return;
     const next = { ...this.#claims, [id]: wanted };
-    writeJson(this.#file, next);
+    writeJson(this.#file, next, 0o600, true);
     this.#claims = next;
   }
 
