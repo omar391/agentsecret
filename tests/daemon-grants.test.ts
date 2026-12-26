@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -10,6 +16,8 @@ import {
   savePasskey,
   takePasskey,
 } from "../cli/daemon/enrolment";
+import { SecretClasses } from "../cli/daemon/classes";
+import { GrantBook, type GrantKind } from "../cli/daemon/grants";
 import { checkCode } from "../cli/daemon/passkey";
 import {
   granted,
@@ -452,4 +460,136 @@ test("attack: with a passkey in place it cannot be replaced or joined by another
   } finally {
     await r.close();
   }
+});
+
+test("upgrade verifies a 3.2.0 signature and protects IDs before any grant filtering", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const old = JSON.parse(
+    readFileSync(
+      new URL("./daemon-grants-3.2.0.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const { stateDir, configDir } = r.options;
+  r.options.pageHost = new URL(old.origin).hostname;
+  r.options.pagePort = Number(new URL(old.origin).port);
+  r.clock.value = old.now;
+  savePasskey(configDir, old.passkey);
+  rmSync(join(stateDir, "secret-classes.json"));
+  const ids = ["2", "3", "4"].map((digit) => SECRET_ID.replace(/^1/, digit));
+  writeFileSync(
+    join(stateDir, "grants.json"),
+    JSON.stringify([
+      ...old.grants,
+      ...ids.map((secretId, i) => ({
+        ...old.grants[0],
+        fields: { secretId },
+        revoked: i === 0,
+        expiresAt: i === 1 ? "2000-01-01" : old.grants[0].expiresAt,
+      })),
+    ]),
+  );
+  r.restart();
+  assert.deepEqual(r.daemon.grants.list(), old.grants);
+  const classes = new SecretClasses(stateDir);
+  for (const id of [SECRET_ID, ...ids]) classes.require(id, "proxy");
+});
+
+test("attack: a damaged class file stops startup and a conflicting class stops proxy use", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const token = await granted(r);
+  const file = join(r.options.stateDir, "secret-classes.json");
+  for (const bad of [
+    "{",
+    "null",
+    "[]",
+    '{"x":"proxy"}',
+    JSON.stringify({ [SECRET_ID]: "unknown" }),
+  ]) {
+    writeFileSync(file, bad);
+    assert.throws(r.restart, /classes_file_damaged/);
+  }
+  writeFileSync(file, JSON.stringify({ [SECRET_ID]: "open" }));
+  r.restart();
+  await assert.rejects(propose(r, { name: "other" }), /secret_class_conflict/);
+  const result = await send(r.proxyPort, "/v1/chat/completions", {
+    headers: { "x-api-key": token },
+  });
+  assert.equal(JSON.parse(result.body).error.type, "secret_class_conflict");
+  assert.equal(r.seen.length, 0);
+});
+
+test("attack: only the first signed approval claims a class, through revocation, expiry and restart", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const { stateDir } = r.options;
+  const classes = new SecretClasses(stateDir);
+  const kind = (wanted: "open" | "proxy"): GrantKind<{ secretId: string }> => ({
+    most: { perDay: 10, days: 90 },
+    async prepare({ secretId }) {
+      return { secretId: classes.check(secretId, wanted) };
+    },
+    lines: ({ secretId }) => [wanted, secretId],
+    approving: ({ secretId }) => classes.claim(secretId, wanted),
+  });
+  const book = new GrantBook({
+    file: join(stateDir, "grants.json"),
+    origin: r.origin,
+    passkey: () => r.passkey.record,
+    now: () => r.clock.value,
+    kinds: { open: kind("open"), proxy: kind("proxy") },
+  });
+  for (const first of ["open", "proxy"] as const) {
+    const other = first === "open" ? "proxy" : "open";
+    const secretId = first === "open" ? SECRET_ID : OTHER_SECRET_ID;
+    const input = {
+      ...REQUEST,
+      fields: { secretId },
+      name: first,
+      kind: first,
+    };
+    await assert.rejects(
+      book.propose({ ...input, perDay: 11 }),
+      /daily_limit_invalid/,
+    );
+    await assert.rejects(book.propose({ ...input, days: 91 }), /days_invalid/);
+    const a = await book.propose(input);
+    const b = await book.propose({ ...input, name: other, kind: other });
+    assert.throws(
+      () =>
+        book.approve(b.id, {
+          ...r.passkey.sign(b, { origin: r.origin }),
+          signature: "",
+        }),
+      /signature_invalid/,
+    );
+    book.approve(a.id, r.passkey.sign(a, { origin: r.origin }));
+    assert.throws(
+      () => book.approve(b.id, r.passkey.sign(b, { origin: r.origin })),
+      /secret_class_conflict/,
+    );
+    if (first === "open") book.revoke(first);
+    else r.clock.value += 31 * 86400000;
+    assert.throws(
+      () => new SecretClasses(stateDir).check(secretId, other),
+      /secret_class_conflict/,
+    );
+  }
+});
+
+test("a failed grant save leaves only the class claim", async (t) => {
+  const r = await rig();
+  t.after(() => r.close());
+  const proposal = await propose(r);
+  mkdirSync(join(r.options.stateDir, "grants.json"));
+  assert.throws(() =>
+    r.daemon.grants.approve(
+      proposal.id,
+      r.passkey.sign(proposal, { origin: r.origin }),
+    ),
+  );
+  assert.deepEqual(r.daemon.grants.list(), []);
+  new SecretClasses(r.options.stateDir).require(SECRET_ID, "proxy");
 });

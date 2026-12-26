@@ -18,6 +18,7 @@ import { join } from "node:path";
 import type { Transport } from "../../protocol/bitwarden";
 import { VERSION } from "../../src/version";
 import { secretAdder } from "./adder";
+import { proxied, SecretClasses } from "./classes";
 import { pageOrigin } from "./config";
 import { passkeyReader } from "./enrolment";
 import { GrantBook } from "./grants";
@@ -72,6 +73,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const passkey = passkeyReader(configDir);
   const audit = new AuditLog(join(stateDir, "audit.jsonl"), now);
   const usage = new Usage(join(stateDir, "usage.json"), now);
+  const classes = new SecretClasses(stateDir);
   const vault = new BwsVault({
     bws: options.bws,
     tokenFile: join(configDir, "bws-token"),
@@ -93,7 +95,10 @@ export function createDaemon(options: DaemonOptions): Daemon {
   /** Keep one token file per live grant, and no others. */
   const syncTokens = () => {
     const live = new Map(
-      grants.list().map((grant) => [grant.name, tokenOf(grant.id)]),
+      grants
+        .list()
+        .filter((grant) => proxied(grant.kind))
+        .map((grant) => [grant.name, tokenOf(grant.id)]),
     );
     for (const name of readdirSync(clientDir))
       if (!live.has(name)) rmSync(join(clientDir, name), { force: true });
@@ -103,7 +108,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const grants: GrantBook = new GrantBook({
     file: join(stateDir, "grants.json"),
     origin,
-    kinds: { "ai-key": aiKeyKind(providers, vault) },
+    kinds: { "ai-key": aiKeyKind(providers, vault, classes) },
     passkey,
     now,
     changed: () => syncTokens(),
@@ -113,10 +118,13 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const digest = (text: string) => createHash("sha256").update(text).digest();
   const grantFor = (token: string) => {
     const wanted = digest(token);
-    const found = grants.find((grant) =>
-      timingSafeEqual(digest(tokenOf(grant.id)), wanted),
+    const found = grants.find(
+      (grant) =>
+        proxied(grant.kind) &&
+        timingSafeEqual(digest(tokenOf(grant.id)), wanted),
     );
     if (!found) throw new Error("token_refused");
+    classes.require(found.fields.secretId as string, "proxy");
     return found;
   };
 
@@ -125,6 +133,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
     server: options.bwsServer,
     fetch: options.fetch ?? fetch,
     providers,
+    classes,
     grants,
     audit,
     tick: options.tick ?? (() => performance.now()),
@@ -159,7 +168,9 @@ export function createDaemon(options: DaemonOptions): Daemon {
           perDay: grant.perDay,
           usedToday: usage.today(grant.id),
           expiresAt: grant.expiresAt,
-          tokenFile: join(clientDir, grant.name),
+          ...(proxied(grant.kind) && {
+            tokenFile: join(clientDir, grant.name),
+          }),
         })),
       "grant.revoke": ({ name }) => {
         grants.revoke(name);
@@ -243,6 +254,10 @@ export function createDaemon(options: DaemonOptions): Daemon {
     grants,
     usage,
     vault,
-    localToken: (name) => tokenOf(grants.active(name).id),
+    localToken: (name) => {
+      const grant = grants.active(name);
+      if (!proxied(grant.kind)) throw new Error("token_refused");
+      return tokenOf(grant.id);
+    },
   };
 }

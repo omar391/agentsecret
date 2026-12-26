@@ -1,0 +1,31 @@
+{
+  "origin": "http://74367b87da2c77ddb1df99a5b3fa22f3.localhost:54563",
+  "now": 1798258189887,
+  "passkey": {
+    "credentialId": "07sVwoyfkTUH8ihnFJQQBQ",
+    "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEzwB-8rvBoIf5mYMszaykanYs1L68_BZxXUbFjQa0N421g9ulQE39ceRcCMOWxJHVTyA8zkm7BVoT6zE3JrUFew"
+  },
+  "grants": [
+    {
+      "id": "34149cf024e147affa705cf978fce8e5",
+      "name": "main",
+      "kind": "ai-key",
+      "fields": {
+        "provider": "openai",
+        "origin": "http://127.0.0.1:54562",
+        "paths": ["/v1/chat/completions"],
+        "secretId": "11111111-2222-4333-8444-555555555555",
+        "secretName": "\"OPENAI_KEY\""
+      },
+      "perDay": 10,
+      "expiresAt": "2027-01-25T04:09:49.887Z",
+      "text": "AgentSecret grant\nName: main\nAllow: use an AI key for model calls. The key itself is never handed out.\nSecret: \"OPENAI_KEY\" (11111111-2222-4333-8444-555555555555)\nSend it only to: http://127.0.0.1:54562\nCall: POST /v1/chat/completions\nDaily limit: 10 calls\nExpires: 2027-01-25T04:09:49.887Z\nRequest: 34149cf024e147affa705cf978fce8e5",
+      "approval": {
+        "credentialId": "07sVwoyfkTUH8ihnFJQQBQ",
+        "authenticatorData": "J8D511CiiIw897zAST8phhfE5kdDXxJHtVQ-6VOTuyMFAAAAAA",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYU1fZ2Q3cnlGV2ozeGZqbVZnTHBBSkZZWjMxb2JxS1RGNTd4OEJQcnBQTSIsIm9yaWdpbiI6Imh0dHA6Ly83NDM2N2I4N2RhMmM3N2RkYjFkZjk5YTViM2ZhMjJmMy5sb2NhbGhvc3Q6NTQ1NjMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQC5lNyRkDKj80Y3ux3vQqjg9TLGQdagxxbt0I0OcD4_TQIgAUcNoYNW45MV_xwxTZVcnjDVGKWW13mxHY-qX1Sv1Us"
+      }
+    }
+  ]
+}

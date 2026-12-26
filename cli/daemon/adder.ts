@@ -16,6 +16,7 @@ import {
   type Project,
   type Transport,
 } from "../../protocol/bitwarden";
+import type { SecretClasses } from "./classes";
 import type { GrantBook } from "./grants";
 import type { AuditLog } from "./ledger";
 import type { Provider } from "./providers";
@@ -33,6 +34,7 @@ export function secretAdder(options: {
   fetch: Transport;
   providers: Record<string, Provider>;
   grants: GrantBook;
+  classes: SecretClasses;
   audit: AuditLog;
   tick: () => number;
 }) {
@@ -98,6 +100,7 @@ export function secretAdder(options: {
     busy = true;
     try {
       const secretId = await store(name, value);
+      options.classes.claim(secretId, "proxy");
       audit.write({ event: "secret_added", grant: name });
       return { secretId };
     } catch (error) {

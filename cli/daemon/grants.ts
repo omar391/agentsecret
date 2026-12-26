@@ -18,6 +18,8 @@ import {
 } from "./passkey";
 
 export interface GrantKind<Fields = Record<string, unknown>> {
+  most?: { perDay: number; days: number };
+  approving?(fields: Fields): void;
   /** Validate a caller's request. Only returned fields are kept. */
   prepare(input: Record<string, unknown>): Promise<Fields>;
   /** Every permission in these fields, one line each. Must depend on nothing else. */
@@ -117,11 +119,6 @@ export class GrantBook {
     return !grant.revoked && this.options.now() < Date.parse(grant.expiresAt);
   }
 
-  #save(): void {
-    writeJson(this.options.file, this.#grants);
-    this.options.changed?.();
-  }
-
   /** Refuse a request that could not be proposed, before anything is done for it. */
   check({ name, perDay, days }: Record<string, unknown>): string {
     if (!this.options.passkey()) throw new Error("no_passkey");
@@ -139,9 +136,12 @@ export class GrantBook {
     const name = this.check(input);
     if (!fields || typeof fields !== "object" || Array.isArray(fields))
       throw new Error("fields_invalid");
-    const prepared = await this.#kind(kind).prepare(
-      fields as Record<string, unknown>,
-    );
+    const ability = this.#kind(kind);
+    if (ability.most) {
+      wholeNumber(perDay, ability.most.perDay, "daily_limit_invalid");
+      wholeNumber(days, ability.most.days, "days_invalid");
+    }
+    const prepared = await ability.prepare(fields as Record<string, unknown>);
     this.#checkRoom(name);
     const draft = {
       id: randomBytes(16).toString("hex"),
@@ -203,6 +203,7 @@ export class GrantBook {
       throw new Error("text_differs_from_request");
     if (this.#grants.some((g) => g.name === proposal.name && this.#live(g)))
       throw new Error("name_in_use");
+    this.#kind(proposal.kind).approving?.(proposal.fields);
     this.#proposals.delete(id); // single use
     const { credentialId, authenticatorData, clientDataJSON, signature } =
       input as AssertionInput;
@@ -210,12 +211,16 @@ export class GrantBook {
       ...proposal,
       approval: { credentialId, authenticatorData, clientDataJSON, signature },
     };
-    this.#grants = [
-      ...this.#grants.filter((other) => this.#live(other)),
-      grant,
-    ];
-    this.#save();
+    const next = [...this.#grants.filter((other) => this.#live(other)), grant];
+    // A failed save leaves the class claimed but gives no power.
+    this.#save(next);
     return grant;
+  }
+
+  #save(next: Grant[]): void {
+    writeJson(this.options.file, next);
+    this.#grants = next;
+    this.options.changed?.();
   }
 
   /** Taking power away needs no Touch ID. */
@@ -223,7 +228,7 @@ export class GrantBook {
     const grant = this.#grants.find((g) => g.name === name && this.#live(g));
     if (!grant) throw new Error("grant_unknown");
     grant.revoked = true;
-    this.#save();
+    this.#save(this.#grants);
     return grant.id;
   }
 

@@ -3,6 +3,7 @@
  *
  * Paths are exact. Only calls that run a model are listed, never files, keys or account settings.
  */
+import type { SecretClasses } from "./classes";
 import type { GrantKind } from "./grants";
 import type { Vault } from "./vault";
 
@@ -47,20 +48,19 @@ export interface AiKeyFields {
   secretName: string;
 }
 
-const SECRET_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-
 export function aiKeyKind(
   providers: Record<string, Provider>,
   vault: Vault,
+  classes: SecretClasses,
 ): GrantKind<AiKeyFields> {
   return {
+    approving: ({ secretId }) => classes.claim(secretId, "proxy"),
     async prepare(input) {
-      const { provider, secretId, ...rest } = input;
+      const { provider, secretId: id, ...rest } = input;
       if (Object.keys(rest).length) throw new Error("fields_invalid");
       if (typeof provider !== "string" || !Object.hasOwn(providers, provider))
         throw new Error("provider_unknown");
-      if (typeof secretId !== "string" || !SECRET_ID.test(secretId))
-        throw new Error("secret_id_invalid");
+      const secretId = classes.check(id, "proxy");
       return {
         provider,
         origin: providers[provider]!.origin,

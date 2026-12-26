@@ -156,6 +156,12 @@ test("daemon add answers with an ID only", async () => {
   const w = await world();
   try {
     assert.deepEqual(await w.secretAdd(), { secretId: SECRET_ID });
+    assert.deepEqual(
+      JSON.parse(
+        readFileSync(join(w.r.options.stateDir, "secret-classes.json"), "utf8"),
+      ),
+      { [SECRET_ID]: "proxy" },
+    );
   } finally {
     await w.close();
   }

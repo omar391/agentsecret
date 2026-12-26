@@ -129,6 +129,12 @@ The daemon rereads a key every 10 minutes. If that fails, it keeps the key it ha
 
 Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value. It can also use up the ten requests a minute, so that your own request has to wait. The audit log shows requests that got as far as a page to approve.
 
+### Secret classes
+
+Adding an AI key or approving its first proxy grant permanently marks that Bitwarden ID as `proxy`. A request alone claims nothing. An `open` secret cannot become a proxy key, and a proxy key cannot become open. Use a new secret if you need a different class. Revocation, expiry and restarts leave the class in place.
+
+Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file.
+
 ### Proxy settings on your Mac
 
 If `HTTP_PROXY` or `http_proxy` is set, a program may send calls for `127.0.0.1` to that proxy, with the local token and everything in the call. We saw this with curl, Bun, and Node when `NODE_USE_ENV_PROXY=1`. Set `NO_PROXY=127.0.0.1,localhost` (and `no_proxy`) for every program that uses the daemon.
