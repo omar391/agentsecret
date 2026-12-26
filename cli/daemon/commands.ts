@@ -1,6 +1,7 @@
 /** `agentsecret daemon ...`: the owner's side of the Mac daemon. */
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { connect } from "node:net";
+import { callDaemon, deposit } from "./client";
+export { callDaemon } from "./client";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -27,42 +28,10 @@ agentsecret daemon install --files <folder> --owner <account> [--bws-server <htt
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
 agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
 agentsecret daemon grant --name <name> --provider <anthropic|openai|openrouter> --secret <Bitwarden secret ID> --per-day <calls> --days <days>   # opens a request that you approve with Touch ID
+agentsecret daemon deposit --worker <name> --binding <name> --mode live --source <new|Bitwarden secret ID>   # one secret, entered on the approval page or already cleared for deposit
 agentsecret daemon grants | revoke --name <name> | audit   # value-free`;
 
 const MACHINE_TOKEN = /^0\.[0-9a-f-]{36}\.[A-Za-z0-9]+:[A-Za-z0-9+/]+={0,2}$/;
-
-/** One request to the running daemon. Errors are its short codes. */
-export function callDaemon(
-  command: string,
-  input: Record<string, unknown> = {},
-  path = CONTROL_SOCKET,
-  patienceMs = 40_000,
-): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    let text = "";
-    const socket = connect(path, () =>
-      socket.write(`${JSON.stringify({ ...input, command })}\n`),
-    );
-    socket.setEncoding("utf8").on("data", (chunk: string) => {
-      text += chunk;
-    });
-    socket.setTimeout(patienceMs, () =>
-      socket.destroy(new Error("daemon_timeout")),
-    );
-    socket.on("error", (error: NodeJS.ErrnoException) =>
-      reject(new Error(error.code ? "daemon_not_running" : error.message)),
-    );
-    socket.on("close", () => {
-      try {
-        const reply = JSON.parse(text) as { ok?: unknown; error?: string };
-        if (reply.error) reject(new Error(reply.error));
-        else resolve(reply.ok);
-      } catch {
-        reject(new Error("daemon_no_reply"));
-      }
-    });
-  });
-}
 
 const show = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -414,6 +383,8 @@ export async function runDaemonCommand(
           days: word,
         }),
       );
+    case "deposit":
+      return deposit(rest);
     case "grants":
       parse({});
       return show(await callDaemon("grant.list"));

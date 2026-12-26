@@ -129,11 +129,29 @@ The daemon rereads a key every 10 minutes. If that fails, it keeps the key it ha
 
 Any program running as you can ask for a grant, and so can learn the name of a secret whose ID it knows. It cannot learn the value. It can also use up the ten requests a minute, so that your own request has to wait. The audit log shows requests that got as far as a page to approve.
 
+### Worker deposits (off by default)
+
+Keep this off for sensitive data. Anyone who can deploy code to the Worker can read its secrets. The daemon checks the version twice, but cannot prevent a separate deploy between its last check and the write. Independent build verification and closing other deploy paths are still required.
+
+The only switch is the optional `workerDeposit` object in root's daemon `config.json`. Omit it to disable deposits. For an isolated test, root must review and pin the following together at startup.
+
+- `account`, `worker`, `version` and `binding` select one existing script, its reviewed version ID and one destination. That version must be latest and serve all traffic. `bindings` lists every existing `secret_text` name, or `[]`. Other binding types are refused.
+- `tokenId` and `tokenRevision` identify a dedicated Bitwarden record and its exact revision date. Set `scope` to `single-worker-editor` only after verifying that the token has solely [Editor on this Worker](https://developers.cloudflare.com/workers/authorization/workers/). The daemon trusts that review. It cannot detect later policy changes from the token itself. Its ID is permanently reserved as `cloudflare`.
+- Optional `secretId` clears one separate Bitwarden ID for the `deposit` class. Never select AI or OAuth credentials. Keep class state through restarts and avoid downgrades.
+
+```sh
+agentsecret daemon deposit --worker <script> --binding <name> --mode live --source new
+```
+
+Enter a new single-line value only in the masked field on the trusted page. For a stored value, replace `new` with the cleared ID. Check the account, version, source and bindings. Touch ID approves one immediate live deployment within five minutes of the request. Cancel on the page or stop the waiting command before the write. Restart discards pending approvals.
+
+Only `stored` confirms success. After `outcome_unknown` or a lost connection, check Cloudflare before requesting another approval. The daemon never retries. A successful write creates a new version, so root must review the new version and bindings before another deposit.
+
 ### Secret classes
 
 Adding an AI key or approving its first proxy grant permanently marks that Bitwarden ID as `proxy`. A request alone claims nothing. An `open` secret cannot become a proxy key, and a proxy key cannot become open. Use a new secret if you need a different class. Revocation, expiry and restarts leave the class in place.
 
-Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file. On every start the daemon marks all stored AI grants as proxy keys, even if previously open. A key added or granted under 3.2.0 whose grant is no longer stored can remain unmarked. Keep those keys separate from open secrets.
+Keep `state/secret-classes.json` across upgrades. If missing, the daemon marks every ID still in `grants.json` as a proxy key, including revoked and expired grants. It stops if the class file is damaged. Version 3.2.0 ignores this file. On every start the daemon marks all stored AI grants as proxy keys, even if previously open. A conflict with a reserved Worker ID stops startup. A key added or granted under 3.2.0 whose grant is no longer stored can remain unmarked. Keep those keys separate from open secrets.
 
 ### Proxy settings on your Mac
 

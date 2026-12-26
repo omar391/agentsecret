@@ -20,6 +20,8 @@ import { VERSION } from "../../src/version";
 import { secretAdder } from "./adder";
 import { proxied, SecretClasses } from "./classes";
 import { pageOrigin } from "./config";
+import { workerDeposits } from "./deposit";
+import type { WorkerDeposit, WorkerTransport } from "./worker";
 import { passkeyReader } from "./enrolment";
 import { GrantBook } from "./grants";
 import { AuditLog, Usage } from "./ledger";
@@ -46,6 +48,8 @@ export interface DaemonOptions {
   providers?: Record<string, Provider>;
   /** How requests reach Bitwarden. Tests replace it; otherwise Node's own fetch. */
   fetch?: Transport;
+  workerDeposit?: () => WorkerDeposit | undefined;
+  workerTransport?: WorkerTransport;
   now?: () => number;
   /** Milliseconds on a clock that nobody can set. */
   tick?: () => number;
@@ -81,6 +85,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
     tick: options.tick ?? (() => performance.now()),
   };
   const api = new VaultApi({ ...access, fetch: options.fetch ?? fetch });
+  const deposits = workerDeposits({
+    config: options.workerDeposit,
+    transport: options.workerTransport,
+    origin,
+    now,
+    tick: access.tick,
+    passkey,
+    api,
+    classes,
+    audit,
+  });
   const vault = new BwsVault({
     ...access,
     bws: options.bws,
@@ -183,7 +198,12 @@ export function createDaemon(options: DaemonOptions): Daemon {
       },
       audit: () => audit.recent(),
     };
-  const command = async (input: Record<string, unknown>) => {
+  const command = async (
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => {
+    if (input?.command === "worker.deposit")
+      return deposits.request(input, signal);
     if (
       typeof input?.command !== "string" ||
       !Object.hasOwn(commands, input.command)
@@ -221,9 +241,16 @@ export function createDaemon(options: DaemonOptions): Daemon {
       socket.setTimeout(60_000, () => socket.destroy());
       let reply: unknown;
       try {
-        reply = {
-          ok: await command(JSON.parse(text.slice(0, text.indexOf("\n")))),
-        };
+        const line = text.slice(0, text.indexOf("\n"));
+        const input = JSON.parse(line);
+        const controller = new AbortController();
+        if (input?.command === "worker.deposit") {
+          if (JSON.stringify(input) !== line)
+            throw new Error("deposit_invalid");
+          socket.setTimeout(330_000);
+          socket.once("close", () => controller.abort());
+        }
+        reply = { ok: await command(input, controller.signal) };
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
         reply = {
@@ -237,6 +264,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   audit.write({ event: "started" });
   return {
     page: createPage({
+      deposits,
       origin,
       configDir,
       stateDir,

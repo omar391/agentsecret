@@ -11,9 +11,11 @@ import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readJson } from "./enrolment";
+import type { WorkerDeposit } from "./worker";
 import { PAGE_PORT } from "./paths";
 
 export interface DaemonConfig {
+  workerDeposit?: WorkerDeposit;
   ownerUid: number;
   ownerName: string;
   /** Absent means Bitwarden's own default. */

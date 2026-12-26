@@ -56,6 +56,7 @@ export class Usage {
 /** The only things an entry may hold. */
 export interface AuditEvent {
   event:
+    | "worker_deposit"
     | "started"
     | "passkey_offered"
     | "grant_requested"
@@ -67,6 +68,8 @@ export interface AuditEvent {
     | "ai_call"
     | "ai_refused"
     | "caller_refused";
+  request?: string;
+  result?: string;
   grant?: string;
   reason?: string;
   status?: number;
@@ -98,8 +101,10 @@ export class AuditLog {
         return;
       }
     }
-    if (this.#dropped) event = { ...event, dropped: this.#dropped };
-    this.#dropped = 0;
+    if (this.#dropped && event.event !== "worker_deposit") {
+      event = { ...event, dropped: this.#dropped };
+      this.#dropped = 0;
+    }
     if (existsSync(this.file) && statSync(this.file).size > MAX_LOG_BYTES)
       renameSync(this.file, `${this.file}.1`);
     const at = new Date(this.now()).toISOString();

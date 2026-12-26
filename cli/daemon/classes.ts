@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readJson, writeJson } from "./enrolment";
 
 const SECRET_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-type Class = "proxy" | "open";
+type Class = "proxy" | "open" | "deposit" | "cloudflare";
 export const proxied = (kind: string) => kind === "ai-key";
 
 export class SecretClasses {
@@ -23,7 +23,11 @@ export class SecretClasses {
         Array.isArray(saved) ||
         Object.entries(saved).some(
           ([id, value]) =>
-            !SECRET_ID.test(id) || (value !== "proxy" && value !== "open"),
+            !SECRET_ID.test(id) ||
+            (value !== "proxy" &&
+              value !== "open" &&
+              value !== "deposit" &&
+              value !== "cloudflare"),
         )
       )
         throw new Error("classes_file_damaged");
@@ -44,6 +48,11 @@ export class SecretClasses {
           SECRET_ID.test(id) &&
           this.#claims[id] !== "proxy"
         ) {
+          if (
+            this.#claims[id] === "cloudflare" ||
+            this.#claims[id] === "deposit"
+          )
+            throw new Error("secret_class_conflict");
           this.#claims[id] = "proxy";
           changed = true;
         }

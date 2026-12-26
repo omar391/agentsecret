@@ -1,18 +1,20 @@
 /** The approval page: shows the exact text, asks for the passkey, and reports the result. */
 import type { RequestListener } from "node:http";
 import { enrolmentWindow, offerPasskey } from "./enrolment";
+import type { WorkerDeposits } from "./deposit";
 import type { GrantBook } from "./grants";
 import type { AuditLog } from "./ledger";
 import { challengeFor, verifyCreation, type Passkey } from "./passkey";
 
-const MAX_BODY_BYTES = 20_000;
+const MAX_BODY_BYTES = 64 * 1024;
 
 const PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>AgentSecret approval</title>
 <style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui;max-width:42rem;margin:3rem auto;padding:0 1rem}
 pre{background:#8882;padding:1rem;white-space:pre-wrap;overflow-wrap:anywhere}button{font:inherit;padding:.6rem 1rem}strong{font-size:1.6rem;letter-spacing:.05em}</style>
 <h1 id="title">AgentSecret</h1><p id="help"></p><pre id="text" hidden></pre>
-<button id="go" hidden></button><p id="say" role="status"></p><script src="/page.js"></script></html>`;
+<label id="entry" hidden>New secret <input id="value" type="password" autocomplete="off" maxlength="8192"></label>
+<button id="go" hidden></button> <button id="cancel" hidden>Cancel</button><p id="say" role="status"></p><script src="/page.js"></script></html>`;
 
 const SCRIPT = `"use strict";
 const $ = (id) => document.getElementById(id);
@@ -20,7 +22,7 @@ const encode = (data) => btoa(String.fromCharCode(...new Uint8Array(data))).repl
 const decode = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
 const api = "/api" + location.pathname;
 const call = async (body) => {
-  const reply = await (await fetch(api, body && { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+  const reply = await (await fetch(api, body && { redirect: "error", method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
   if (reply.error) throw new Error(reply.error);
   return reply;
 };
@@ -37,25 +39,55 @@ const enrol = async (view) => {
   while (!(await call(offer)).stored) await new Promise((done) => setTimeout(done, 1000));
   $("say").textContent = "The passkey is stored. Go back to the admin install window.";
 };
+const deposit = location.pathname.startsWith("/deposit/");
 const approve = async (view) => {
-  const signed = await navigator.credentials.get({ publicKey: { challenge: decode(view.challenge), rpId: location.hostname, userVerification: "required",
+  let challenge = decode(view.challenge);
+  const extra = {};
+  if (deposit) {
+    if ($("text").textContent !== view.text) throw new Error("text_changed");
+    if (view.enter) {
+      extra.value = $("value").value;
+      $("value").value = "";
+      $("entry").hidden = true;
+    }
+    challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(view.challenge + "\\0" + (extra.value || "")));
+  }
+  const signed = await navigator.credentials.get({ publicKey: { challenge, rpId: location.hostname, userVerification: "required",
     allowCredentials: [{ type: "public-key", id: decode(view.credentialId), transports: ["internal"] }] } });
-  await call({ text: view.text, credentialId: signed.id, authenticatorData: encode(signed.response.authenticatorData),
+  const receipt = await call({ ...extra, text: view.text, credentialId: signed.id, authenticatorData: encode(signed.response.authenticatorData),
     clientDataJSON: encode(signed.response.clientDataJSON), signature: encode(signed.response.signature) });
-  $("say").textContent = "Approved. You can close this page.";
+  $("say").textContent = deposit ? receipt.result : "Approved. You can close this page.";
 };
 const fail = (error) => { $("say").textContent = "Not done: " + error.message; };
 call().then((view) => {
   const enrolling = location.pathname === "/enrol";
-  $("title").textContent = enrolling ? "Create the approval passkey" : "Approve this grant?";
+  $("title").textContent = enrolling ? "Create the approval passkey" : deposit ? "Approve this live deposit?" : "Approve this grant?";
   $("help").textContent = enrolling ? "Do this only while you run the AgentSecret admin install yourself, and only if the address above is the one that window printed." : "Read every line. Approve only if you asked for this.";
   if (view.text) { $("text").textContent = view.text; $("text").hidden = false; }
   const button = $("go");
+  const cancel = async () => {
+    button.hidden = $("cancel").hidden = $("entry").hidden = true;
+    $("value").value = "";
+    const receipt = await call({cancel:true});
+    $("say").textContent = receipt.result;
+  };
+  if (deposit) {
+    $("entry").hidden = !view.enter;
+    $("cancel").hidden = false;
+    $("cancel").onclick = () => cancel().catch(fail);
+  }
   button.textContent = enrolling ? "Create passkey with Touch ID" : "Approve with Touch ID";
   button.hidden = false;
   button.onclick = async () => {
     button.disabled = true;
-    try { await (enrolling ? enrol(view) : approve(view)); button.hidden = true; } catch (error) { fail(error); button.disabled = false; }
+    try {
+      await (enrolling ? enrol(view) : approve(view));
+      button.hidden = $("cancel").hidden = true;
+    } catch (error) {
+      if (deposit) {
+        await cancel().catch(() => { $("say").textContent = "Check provider state before asking again."; });
+      } else { fail(error); button.disabled = false; }
+    }
   };
 }).catch(fail);`;
 
@@ -75,6 +107,7 @@ export function createPage(options: {
   configDir: string;
   stateDir: string;
   grants: GrantBook;
+  deposits: WorkerDeposits;
   audit: AuditLog;
   passkey: () => Passkey | null;
   now: () => number;
@@ -95,10 +128,14 @@ export function createPage(options: {
     if (request.headers.host !== host)
       return json(403, { error: "host_refused" });
     const grantId = /^\/api\/grant\/([0-9a-f]{32})$/.exec(url)?.[1];
+    const ticket = /^\/api\/deposit\/([0-9a-f]{32})$/.exec(url)?.[1];
+    let deposit: ReturnType<WorkerDeposits["once"]> | undefined;
     let grantName: string | undefined;
     try {
       if (method === "GET") {
-        if (url === "/enrol" || /^\/grant\/[0-9a-f]{32}$/.test(url))
+        if (ticket)
+          return json(200, await options.deposits.once(ticket).view());
+        if (url === "/enrol" || /^\/(?:grant|deposit)\/[0-9a-f]{32}$/.test(url))
           return send(200, "text/html", PAGE);
         if (url === "/page.js") return send(200, "text/javascript", SCRIPT);
         if (url === "/api/enrol")
@@ -120,14 +157,23 @@ export function createPage(options: {
       // Look before reading the body, so that strangers cannot keep a connection busy.
       const window =
         url === "/api/enrol" ? enrolmentWindow(configDir, now()) : undefined;
-      if (grantId) grantName = grants.proposal(grantId).name;
+      if (ticket) deposit = options.deposits.once(ticket);
+      else if (grantId) grantName = grants.proposal(grantId).name;
       else if (!window) return json(404, { error: "not_found" });
+      request.setEncoding("utf8");
       let body = "";
       for await (const chunk of request) {
         body += chunk;
         if (body.length > MAX_BODY_BYTES) throw new Error("body_too_large");
       }
       const input = JSON.parse(body) as Record<string, string>;
+      if (deposit) {
+        if (body === '{"cancel":true}') {
+          return json(200, { result: deposit.cancel() });
+        }
+        if (JSON.stringify(input) !== body) throw new Error("deposit_invalid");
+        return json(200, { result: await deposit.approve(input) });
+      }
       if (window) {
         const { challenge } = window;
         const passkey = verifyCreation(input, { origin, challenge });
@@ -135,10 +181,14 @@ export function createPage(options: {
         if (offer.stored) audit.write({ event: "passkey_offered" });
         return json(200, offer);
       }
-      grants.approve(grantId!, input);
+      await grants.approve(grantId!, input);
       audit.write({ event: "grant_approved", grant: grantName });
       return json(200, { approved: true });
     } catch (error) {
+      if (ticket) {
+        deposit?.cancel();
+        return json(400, { error: "request_unknown" });
+      }
       const message = error instanceof Error ? error.message : "";
       const code = /^[a-z_]{1,40}$/.test(message) ? message : "request_invalid";
       if (method === "POST" && grantName)

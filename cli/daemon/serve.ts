@@ -164,6 +164,7 @@ export function serve(): void {
     clientDir: join(ROOT, "client"),
     bws: join(ROOT, "bin/bws"),
     bwsServer: config.bwsServer,
+    workerDeposit: () => readConfig(join(ROOT, "config")).workerDeposit,
     ownerUid: config.ownerUid,
     pageHost: config.pageHost,
     pagePort: PAGE_PORT,
