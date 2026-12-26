@@ -35,6 +35,23 @@ export function openValue(value: unknown): string {
   return value;
 }
 
+/** A stream has no replayable source. Fetch must not resend a create on HTTP 421. */
+export const vaultFetch: Transport = (url, init) => {
+  if (
+    init.method === "POST" &&
+    typeof init.body === "string" &&
+    !url.endsWith("/connect/token")
+  ) {
+    const once = {
+      ...init,
+      body: new Response(init.body).body,
+      duplex: "half",
+    };
+    return fetch(url, once);
+  }
+  return fetch(url, init);
+};
+
 export class VaultApi {
   #busy = false;
   #reads: number[] = [];

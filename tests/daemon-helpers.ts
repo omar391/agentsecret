@@ -1,4 +1,5 @@
 /** Shared fixtures for the Mac daemon tests. Every secret here is synthetic. */
+import assert from "node:assert/strict";
 import {
   createHash,
   generateKeyPairSync,
@@ -22,6 +23,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import {
   createDaemon,
   type Daemon,
@@ -308,4 +310,68 @@ export async function granted(
     r.passkey.sign(proposal, { origin: r.origin }),
   );
   return r.daemon.localToken((change.name as string) ?? "main");
+}
+
+/** Execute the actual page script with a software passkey and a manual expiry clock. */
+export async function entryPage(r: Rig, pathname: string) {
+  const nodes: Record<string, any> = { value: {} };
+  const headers = { host: new URL(r.origin).host, origin: r.origin };
+  const script = await send(r.pagePort, "/page.js", { method: "GET", headers });
+  let next = "";
+  let reply: any;
+  let expire!: () => void;
+  await runInNewContext(script.body, {
+    location: {
+      pathname,
+      hostname: new URL(r.origin).hostname,
+      replace: (path: string) => {
+        next = path;
+      },
+    },
+    document: { getElementById: (id: string) => (nodes[id] ??= {}) },
+    setTimeout: (fn: () => void) => {
+      expire = fn;
+    },
+    fetch: async (path: string, init?: RequestInit) => {
+      assert.equal(path, "/api" + pathname);
+      const res = await send(r.pagePort, path, {
+        headers,
+        method: init?.method ?? "GET",
+        body: init?.body as string,
+      });
+      reply = JSON.parse(res.body);
+      return { json: () => reply };
+    },
+    navigator: {
+      credentials: {
+        get: async ({ publicKey }: any) => {
+          const shown = nodes.text.textContent;
+          assert.equal(nodes.value.value, "");
+          const proof = r.passkey.sign(
+            { id: "", text: shown },
+            {
+              origin: r.origin,
+              challenge: Buffer.from(publicKey.challenge).toString("base64url"),
+            },
+          );
+          const bytes = (s: string) => Buffer.from(s, "base64url");
+          return {
+            id: proof.credentialId,
+            response: {
+              authenticatorData: bytes(proof.authenticatorData),
+              clientDataJSON: bytes(proof.clientDataJSON),
+              signature: bytes(proof.signature),
+            },
+          };
+        },
+      },
+    },
+    atob,
+    btoa,
+    crypto,
+    TextEncoder,
+  });
+
+  assert.equal(nodes.entry.hidden, false);
+  return { nodes, expire, next: () => next, reply: () => reply };
 }

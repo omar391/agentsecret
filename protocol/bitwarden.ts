@@ -336,7 +336,7 @@ async function ownProject(
  * `POST /organizations/{id}/projects` with the encrypted name, as in bitwarden/server's
  * ProjectsController. It never deletes a project.
  */
-async function createProject(
+export async function createNewProject(
   transport: Transport,
   session: BitwardenSession,
 ): Promise<Project> {
@@ -354,7 +354,14 @@ async function createProject(
       throw new HttpError(409, "bitwarden_project_create_rejected");
     throw error;
   }
-  const mine = usable(session, created);
+  return usable(session, created);
+}
+
+async function createProject(
+  transport: Transport,
+  session: BitwardenSession,
+): Promise<Project> {
+  const mine = await createNewProject(transport, session);
   // Another call may have created one at the same moment. All of them use the same one; the other
   // stays, because deleting it could destroy a key that someone has just saved in it.
   const agreed = await listProjects(transport, session).then(
@@ -382,10 +389,20 @@ export async function chooseProject(
   transport: Transport,
   session: BitwardenSession,
 ): Promise<Project> {
+  const existing = await findProject(transport, session);
+  if (existing) return existing;
+  return createProject(transport, session);
+}
+
+/** Preview the same destination without creating anything before approval. */
+export async function findProject(
+  transport: Transport,
+  session: BitwardenSession,
+): Promise<Project | undefined> {
   const listed = await listProjects(transport, session);
   if (listed.length === 1) return usable(session, listed[0]);
   const own = await ownProject(session, listed);
-  return own ? usable(session, own) : createProject(transport, session);
+  return own ? usable(session, own) : undefined;
 }
 
 /**

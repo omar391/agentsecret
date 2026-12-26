@@ -20,6 +20,7 @@ import { VERSION } from "../../src/version";
 import { secretAdder } from "./adder";
 import { proxied, SecretClasses } from "./classes";
 import { pageOrigin } from "./config";
+import { pendingEntries } from "./entry";
 import { workerDeposits } from "./deposit";
 import type { WorkerDeposit, WorkerTransport } from "./worker";
 import { passkeyReader } from "./enrolment";
@@ -28,7 +29,7 @@ import { AuditLog, Usage } from "./ledger";
 import { createPage } from "./page";
 import { aiKeyKind, PROVIDERS, type Provider } from "./providers";
 import { createProxy } from "./proxy";
-import { VaultApi } from "./vault-api";
+import { VaultApi, vaultFetch } from "./vault-api";
 import { BwsVault, type Vault } from "./vault";
 
 export interface DaemonOptions {
@@ -84,14 +85,12 @@ export function createDaemon(options: DaemonOptions): Daemon {
     server: options.bwsServer,
     tick: options.tick ?? (() => performance.now()),
   };
-  const api = new VaultApi({ ...access, fetch: options.fetch ?? fetch });
-  const deposits = workerDeposits({
+  const api = new VaultApi({ ...access, fetch: options.fetch ?? vaultFetch });
+  const entries = pendingEntries({ origin, now, tick: access.tick, passkey });
+  const deposit = workerDeposits({
     config: options.workerDeposit,
     transport: options.workerTransport,
-    origin,
-    now,
-    tick: access.tick,
-    passkey,
+    entries,
     api,
     classes,
     audit,
@@ -149,6 +148,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   };
 
   const addSecret = secretAdder({
+    entries,
     api,
     tick: access.tick,
     providers,
@@ -167,7 +167,6 @@ export function createDaemon(options: DaemonOptions): Daemon {
         proxy: `http://127.0.0.1:${proxyPort}`,
         page: origin,
       }),
-      "secret.add": addSecret,
       "grant.propose": async (input) => {
         const { id, name, text } = await grants.propose(input);
         audit.write({ event: "grant_requested", grant: name });
@@ -202,8 +201,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ) => {
-    if (input?.command === "worker.deposit")
-      return deposits.request(input, signal);
+    if (input?.command === "worker.deposit") return deposit(input, signal);
+    if (input?.command === "secret.add") return addSecret(input, signal);
     if (
       typeof input?.command !== "string" ||
       !Object.hasOwn(commands, input.command)
@@ -244,10 +243,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
         const line = text.slice(0, text.indexOf("\n"));
         const input = JSON.parse(line);
         const controller = new AbortController();
-        if (input?.command === "worker.deposit") {
+        if (
+          input?.command === "worker.deposit" ||
+          input?.command === "secret.add"
+        ) {
           if (JSON.stringify(input) !== line)
-            throw new Error("deposit_invalid");
-          socket.setTimeout(330_000);
+            throw new Error(
+              input.command === "secret.add"
+                ? "add_invalid"
+                : "deposit_invalid",
+            );
+          socket.setTimeout(input.command === "secret.add" ? 380_000 : 330_000);
           socket.once("close", () => controller.abort());
         }
         reply = { ok: await command(input, controller.signal) };
@@ -264,7 +270,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   audit.write({ event: "started" });
   return {
     page: createPage({
-      deposits,
+      entries,
       origin,
       configDir,
       stateDir,

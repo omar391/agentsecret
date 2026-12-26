@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
 import { savePasskey } from "../cli/daemon/enrolment";
 import { deposit } from "../cli/daemon/client";
 import { SecretClasses } from "../cli/daemon/classes";
 import {
   REQUEST,
+  entryPage,
   SECRET_ID,
   OTHER_SECRET_ID,
   SoftwarePasskey,
@@ -83,6 +83,7 @@ test("config rejects unknown or broad rights, obsolete pins, path tricks and cla
     { tokenId: SECRET_ID, secretId: undefined },
     { url: "elsewhere" },
   ]) {
+    // @ts-expect-error Deliberately supply invalid root configuration, including a broader scope.
     r.options.workerDeposit = () => ({ ...target, ...change });
     assert.throws(r.restart, /worker_config_invalid|secret_class_conflict/);
   }
@@ -187,51 +188,13 @@ test("the served page masks, freezes, signs and clears the entered value", async
     (await w.get(w.path)).body,
     /type="password" autocomplete="off"/,
   );
-  const nodes: Record<string, any> = { value: {} };
   const page = await w.view();
-  assert.equal(page.enter, true);
-  let shown = "";
-  const script = (await w.get("/page.js")).body;
-  await runInNewContext(script, {
-    location: { pathname: w.path, hostname: new URL(w.r.origin).hostname },
-    document: { getElementById: (id: string) => (nodes[id] ??= {}) },
-    fetch: async (path: string, init?: RequestInit) => ({
-      json: () => (init ? w.post(JSON.parse(String(init.body))) : page),
-    }),
-    navigator: {
-      credentials: {
-        get: async ({ publicKey }: any) => {
-          shown = nodes.text.textContent;
-          assert.equal(nodes.value.value, "");
-          const proof = w.r.passkey.sign(
-            { id: "", text: shown },
-            {
-              origin: w.r.origin,
-              challenge: Buffer.from(publicKey.challenge).toString("base64url"),
-            },
-          );
-          const bytes = (s: string) => Buffer.from(s, "base64url");
-          return {
-            id: proof.credentialId,
-            response: {
-              authenticatorData: bytes(proof.authenticatorData),
-              clientDataJSON: bytes(proof.clientDataJSON),
-              signature: bytes(proof.signature),
-            },
-          };
-        },
-      },
-    },
-    atob,
-    btoa,
-    crypto,
-    TextEncoder,
-  });
+  const { nodes } = await entryPage(w.r, w.path);
   assert.equal(nodes.entry.hidden, false);
   nodes.value.value = value;
   await nodes.go.onclick();
   assert.equal(nodes.say.textContent, "stored");
-  assert.equal(shown, page.text);
+  assert.equal(nodes.text.textContent, page.text);
   assert.equal(await receipt, "stored");
   assert.equal(JSON.parse(w.writes()[0]![1].body!).text, value);
   w.clean(nodes.say.textContent);

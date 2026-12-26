@@ -1,7 +1,7 @@
 /** `agentsecret daemon ...`: the owner's side of the Mac daemon. */
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { callDaemon, deposit } from "./client";
-export { callDaemon } from "./client";
+import { add, callDaemon, deposit } from "./client";
+export { add, callDaemon } from "./client";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -23,7 +23,7 @@ import { uninstall } from "./uninstall";
 import { portFacts, portsStayHeld, update } from "./update";
 
 export const DAEMON_HELP = `agentsecret daemon setup --files <folder> [--owner <account>] [--bws-server <https origin>]   # macOS, in a terminal: check the files, then install and create the passkey, asking for your password
-agentsecret daemon add --name <name> --provider <anthropic|openai|openrouter> --per-day <calls> --days <days>   # hidden prompt for the key; stores it in Bitwarden and asks you to approve its use
+agentsecret daemon add --name <name> --provider <anthropic|openai|openrouter> --per-day <calls> --days <days>   # enter the key on the approval page, then approve its use separately
 agentsecret daemon install --files <folder> --owner <account> [--bws-server <https origin>] [--dry-run]   # macOS: check node, bws and cli.mjs in that folder, then print the one admin command; it may run from another admin account
 agentsecret daemon update --files <folder> [--new-token] [--new-passkey] [--dry-run]   # same, for a new version
 agentsecret daemon uninstall [--files <folder>] [--dry-run] | status
@@ -230,9 +230,13 @@ export function proxyWarning(env: NodeJS.ProcessEnv): string | undefined {
   return `Warning: ${proxies.join(" and ")} may send your local token and request to a proxy. Set NO_PROXY and no_proxy to 127.0.0.1,localhost.`;
 }
 
-async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
+function warnAboutProxy() {
   const warning = proxyWarning(process.env);
   if (warning) console.error(warning);
+}
+
+async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
+  warnAboutProxy();
   const { name, provider, secret } = values;
   const request = {
     name,
@@ -263,62 +267,10 @@ async function grant(values: Values, socket = CONTROL_SOCKET): Promise<void> {
   );
 }
 
-/** What to do about the daemon's short codes from `secret.add`. */
-const ADD_HELP: Record<string, string> = {
-  vault_account_read_only:
-    'The machine account may only read its project. In Bitwarden, give it "Can read, write" on that project, or create the secret there yourself and use `daemon grant --secret`.',
-  vault_write_refused:
-    'Bitwarden refused the new secret. Check that the machine account has "Can read, write" on the project and that your plan has room.',
-  vault_token_rejected:
-    "Bitwarden refused the machine-account token. Replace it with `daemon update --new-token`.",
-  bitwarden_project_create_rejected:
-    'Bitwarden refused to create the project "agentsecret"; your plan may be at its project limit. Give the machine account "Can read, write" on a project named "agentsecret", or leave it only one project that it may write.',
-  save_outcome_unknown:
-    "Bitwarden may or may not hold the secret. Look there before you try again.",
-};
-
-/** `daemon add`: hidden prompt, create in Bitwarden, then the usual Touch ID grant. */
-export async function add(
-  values: Values,
-  readHidden: () => Promise<string>,
-  socket = CONTROL_SOCKET,
-): Promise<void> {
-  const { name, provider } = values;
-  const limits = {
-    perDay: Number(values["per-day"]),
-    days: Number(values.days),
-  };
-  if (!name || !provider || !limits.perDay || !limits.days)
-    throw new Error(`Usage:\n${DAEMON_HELP}`);
-  console.error(`Paste the ${provider} API key. It is not shown.`);
-  const value = (await readHidden()).trim();
-  let secretId: string;
-  try {
-    ({ secretId } = (await callDaemon(
-      "secret.add",
-      { name, provider, value, ...limits },
-      socket,
-      65_000,
-    )) as { secretId: string });
-  } catch (error) {
-    const help = ADD_HELP[(error as Error).message];
-    if (help) console.error(help);
-    throw error;
-  }
-  console.log(`Stored in Bitwarden as secret ${secretId}.`);
-  try {
-    await grant({ ...values, secret: secretId }, socket);
-  } catch (error) {
-    console.error(
-      `Not approved. The secret stays in Bitwarden. To ask again:\n\nagentsecret daemon grant --name ${name} --provider ${provider} --secret ${secretId} --per-day ${limits.perDay} --days ${limits.days}`,
-    );
-    throw error;
-  }
-}
-
 export async function runDaemonCommand(
   args: string[],
   readHidden: () => Promise<string>,
+  signal?: AbortSignal,
 ): Promise<void> {
   const [action, ...rest] = args;
   const flag = { type: "boolean" } as const,
@@ -330,15 +282,8 @@ export async function runDaemonCommand(
     case "setup":
       return setup(parse({ files: word, owner: word, "bws-server": word }));
     case "add":
-      return add(
-        parse({
-          name: word,
-          provider: word,
-          "per-day": word,
-          days: word,
-        }),
-        readHidden,
-      );
+      warnAboutProxy();
+      return add(rest, CONTROL_SOCKET, undefined, signal);
     case "install":
       return change(
         "install",

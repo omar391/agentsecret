@@ -119,9 +119,9 @@ Two windows are used. The **clean window** is for everything with your password.
     node /Users/Shared/agentsecret/cli.mjs daemon add --name first --provider openai --per-day 5 --days 1
     ```
 
-    At `Secret value (hidden):` type `invented-value-not-a-key` and press Return. Nothing appears. You should then see `Stored in Bitwarden as secret` with an ID, the text of the grant and an address. The command then waits.
+    The command should open a page and print its address. Stop if the terminal asks for a key. Check the same `.localhost:47640` address used at enrolment, the name `first`, class `proxy`, provider `openai` and Bitwarden destination. Type `invented-value-not-a-key` only in the masked field. Click "Approve with Touch ID" to store it once. The terminal should confirm storage without printing the value.
 
-18. **Approve it.** Open that address and check that it is on the same `.localhost:47640` name as before. Read every line: `"first"`, `https://api.openai.com`, `Daily limit: 5 calls`, and tomorrow's date. Click "Approve with Touch ID". You should see "Approved." on the page and in the normal window.
+18. **Approve use.** The same tab should now show a separate grant. Check the name `first`, the new Bitwarden ID, `https://api.openai.com`, `Daily limit: 5 calls` and tomorrow's date. Click "Approve with Touch ID" again. The page should say "Approved."
 
 19. **Make one call with the invented value.** In the normal window:
 

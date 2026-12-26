@@ -2621,7 +2621,7 @@ async function main() {
     return;
   }
   if (command === "daemon") {
-    await runDaemonCommand(args, readSecretInput);
+    await runDaemonCommand(args, readSecretInput, operation.signal);
     return;
   }
   if (command === "login") {

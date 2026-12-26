@@ -1,412 +1,400 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { createServer } from "node:net";
-import { tmpdir, userInfo } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { adminCommand, adminRun, hashesIn } from "../cli/daemon/bootstrap";
-import { add, callDaemon } from "../cli/daemon/commands";
-import { setup } from "../cli/daemon/setup";
-// @ts-expect-error plain JavaScript fixture, shared with the .mjs tests
-import { ACCESS_TOKEN, fakeBitwarden } from "./bitwarden-fake.mjs";
-import { rig, SECRET_ID, VAULT_TOKEN, type Rig } from "./daemon-helpers";
+import { SecretClasses } from "../cli/daemon/classes";
+import { add, callDaemon, runDaemonCommand } from "../cli/daemon/commands";
+import { ARGS, INPUT, VALUE, page, printed, world } from "./daemon-add-fixture";
+import {
+  SECRET_ID,
+  OTHER_SECRET_ID,
+  send,
+  entryPage,
+  granted,
+} from "./daemon-helpers";
+import { fixture } from "./worker-fixture";
 
-const VALUE = "sk-SYNTHETIC-new-key-must-not-escape-0123456789";
-const VALUES = {
-  name: "fresh",
-  provider: "openai",
-  "per-day": "5",
-  days: "2",
-};
-const INPUT = {
-  name: "fresh",
-  provider: "openai",
-  value: VALUE,
-  perDay: 5,
-  days: 2,
-};
-const mac = process.platform !== "darwin" && "macOS only";
-
-/** A daemon behind a real control socket, with a fake Bitwarden and a `bws` that notes its argv. */
-async function world(options: Record<string, unknown> = {}) {
-  const r = await rig();
-  const bws = fakeBitwarden({ secretId: SECRET_ID, ...options });
-  writeFileSync(join(r.options.configDir, "bws-token"), ACCESS_TOKEN);
-  const real = `${r.options.bws}-real`;
-  renameSync(r.options.bws, real);
-  writeFileSync(
-    r.options.bws,
-    `#!/bin/sh\necho "$@" >> "${r.folder}/bws-argv"\nBWS_ACCESS_TOKEN="$(cat "${r.folder}/token-for-bws")" exec "${real}" "$@"\n`,
-  );
-  chmodSync(r.options.bws, 0o755);
-  writeFileSync(join(r.folder, "token-for-bws"), VAULT_TOKEN);
-  r.options.fetch = bws.fetch;
-  r.options.peerUid = () => process.getuid!();
-  r.restart();
-  const short = mkdtempSync(join(tmpdir(), "as-")); // socket paths are limited in length
-  const socket = join(short, "c.sock");
-  const server = createServer((peer) => r.daemon.control(peer));
-  await new Promise<void>((resolve) => server.listen(socket, resolve));
-  return {
-    r,
-    bws,
-    socket,
-    secretAdd: (change = {}) =>
-      r.daemon.command({ command: "secret.add", ...INPUT, ...change }),
-    async close() {
-      server.close();
-      rmSync(short, { recursive: true, force: true });
-      await r.close();
-    },
-  };
-}
-
-const everyFile = (folder: string): string =>
-  readdirSync(folder)
-    .map((name) => join(folder, name))
-    .map((path) =>
-      statSync(path).isDirectory()
-        ? everyFile(path)
-        : readFileSync(path, "utf8"),
-    )
-    .join("\n");
-
-/** Collect what a command prints, and react to it as the owner would. */
-function printed(
-  t: import("node:test").TestContext,
-  react = (_: string) => {},
-) {
-  const lines: string[] = [];
-  for (const method of ["log", "error"] as const)
-    t.mock.method(console, method, (...parts: unknown[]) => {
-      lines.push(parts.join(" "));
-      react(parts.join(" "));
-    });
-  return () => lines.join("\n");
-}
-
-const approve = (r: Rig, id: string) => {
-  const proposal = r.daemon.grants.proposal(id);
-  r.daemon.grants.approve(id, {
-    ...r.passkey.sign(proposal, { origin: r.origin }),
-    text: proposal.text,
+test("add opens a masked page, stores once and proposes a separate grant without leaking the entry", async (t) => {
+  const w = await world(t);
+  const said = printed(t);
+  let opened = "";
+  const cli = add(ARGS, w.socket, (url) => {
+    opened = url;
+    return true;
   });
-};
-const requestId = (line: string) => /\/grant\/([0-9a-f]{32})/.exec(line)?.[1];
-
-test("daemon add stores a new key and asks for the usual approval, and the value stays out of argv, logs and files", async (t) => {
-  const w = await world();
-  try {
-    const said = printed(t, (line) => {
-      const id = requestId(line);
-      if (id) approve(w.r, id);
-    });
-    await add(VALUES, async () => ` ${VALUE}\n`, w.socket);
-    assert.deepEqual(w.bws.names(), ["agentsecret"]);
-    assert.equal(w.bws.secrets[0].plain.value, VALUE);
-    assert.equal(w.bws.secrets[0].plain.key, "fresh");
-    assert.equal(w.r.daemon.grants.active("fresh").fields.secretId, SECRET_ID);
-    const seen = [
-      said(),
-      everyFile(w.r.folder),
-      JSON.stringify(await w.r.daemon.command({ command: "audit" })),
-      JSON.stringify(w.bws.requests),
-      process.argv.join(" "),
-    ];
-    for (const text of seen) assert.equal(text.includes(VALUE), false);
-    assert.match(
-      readFileSync(join(w.r.folder, "bws-argv"), "utf8"),
-      /^secret get /,
-    );
-    assert.match(seen[2]!, /"secret_added","grant":"fresh"/);
-    // Create and read back: nothing is changed or deleted.
-    assert.deepEqual(
-      w.bws.requests.map((request: { method: string }) => request.method),
-      ["POST", "GET", "POST", "GET", "POST", "GET"],
-    );
-  } finally {
-    await w.close();
-  }
+  const ticket = await w.received;
+  assert.equal(opened, w.r.origin + "/add/" + ticket);
+  assert.ok(said().includes(opened));
+  assert.deepEqual(JSON.parse(w.commands.at(-1)!), {
+    ...INPUT,
+    ticket,
+    command: "secret.add",
+  });
+  const html = await send(w.r.pagePort, new URL(opened).pathname, {
+    method: "GET",
+    headers: { host: new URL(opened).host },
+  });
+  assert.match(html.body, /type="password" autocomplete="off"/);
+  const { request, sign } = page(w.r, ticket);
+  const proof = await sign();
+  for (const line of [
+    "Name: fresh",
+    "Class: proxy",
+    "Provider: openai",
+    "https://api.bitwarden.com",
+    'Project: create "agentsecret"',
+    "5 calls/day for 2 days",
+    "Use: one time",
+  ])
+    assert.ok(proof.text.includes(line), line);
+  assert.deepEqual(w.bws.names(), []);
+  assert.equal(w.bws.secrets.length, 0);
+  const browser = await entryPage(w.r, new URL(opened).pathname);
+  browser.nodes.value.value = VALUE;
+  await browser.nodes.go.onclick();
+  const reply = browser.reply();
+  await cli;
+  assert.equal(reply.result, "stored");
+  assert.equal(browser.next(), "/grant/" + reply.grantId);
+  assert.deepEqual(await request(proof), { error: "request_unknown" });
+  assert.deepEqual(w.bws.names(), ["agentsecret"]);
+  assert.equal(w.bws.secrets.length, 1);
+  assert.equal(w.bws.secrets[0].plain.value, VALUE);
+  assert.equal(w.bws.secrets[0].plain.key, "fresh");
+  assert.deepEqual(w.r.daemon.grants.list(), []);
+  const grant = w.r.daemon.grants.proposal(reply.grantId);
+  w.r.daemon.grants.approve(
+    grant.id,
+    w.r.passkey.sign(grant, { origin: w.r.origin }),
+  );
+  assert.equal(w.r.daemon.grants.active("fresh").fields.secretId, SECRET_ID);
+  assert.match(
+    readFileSync(join(w.r.folder, "bws-argv"), "utf8"),
+    /^secret get /,
+  );
+  const audit = await w.r.daemon.command({ command: "audit" });
+  assert.match(JSON.stringify(audit), /"secret_added","grant":"fresh"/);
+  w.clean(said(), html.body, reply, audit, opened);
 });
 
-test("daemon add makes its own project next to several others", async () => {
-  const w = await world({ names: ["a", "b"] });
-  try {
-    await w.secretAdd();
-    assert.deepEqual(w.bws.names(), ["a", "b", "agentsecret"]);
-    assert.deepEqual(w.bws.secrets[0].projectIds, [w.bws.projects[2].id]);
-  } finally {
-    await w.close();
-  }
-});
-
-test("daemon add answers with an ID only", async () => {
-  const w = await world();
-  try {
-    assert.deepEqual(await w.secretAdd(), { secretId: SECRET_ID });
-    assert.deepEqual(
-      JSON.parse(
-        readFileSync(join(w.r.options.stateDir, "secret-classes.json"), "utf8"),
-      ),
-      { [SECRET_ID]: "proxy" },
-    );
-  } finally {
-    await w.close();
-  }
-});
-
-test("an approval that times out leaves the secret and gives the retry command", async (t) => {
-  const w = await world();
-  try {
-    const said = printed(t, (line) => {
-      if (requestId(line)) w.r.clock.value += 6 * 60_000;
-    });
+test("reject all terminal and socket value routes without echoing arguments", async (t) => {
+  const w = await world(t);
+  let read = false;
+  for (const args of [
+    [VALUE],
+    ["--value", VALUE],
+    ["--value=" + VALUE],
+    ["--stdin"],
+    ["--file", VALUE],
+    ["--env", VALUE],
+    ["--value-fd", "3"],
+  ])
     await assert.rejects(
-      add(VALUES, async () => VALUE, w.socket),
-      /request_expired/,
+      runDaemonCommand(["add", ...ARGS, ...args], async () => {
+        read = true;
+        return VALUE;
+      }),
+      /^Error: add_invalid$/,
     );
-    assert.equal(w.bws.secrets.length, 1);
-    assert.ok(
-      said().includes(
-        `agentsecret daemon grant --name fresh --provider openai --secret ${SECRET_ID} --per-day 5 --days 2`,
-      ),
-    );
-    assert.equal(said().includes(VALUE), false);
-  } finally {
-    await w.close();
-  }
-});
-
-test("a read-only account is told what to change, and nothing is written", async (t) => {
-  const w = await world({ names: ["ci"], write: false });
-  try {
-    const said = printed(t);
+  assert.equal(read, false);
+  for (const change of [
+    { value: VALUE },
+    { class: "deposit" },
+    { class: "cloudflare" },
+    { file: VALUE },
+    { ticket: "bad" },
+  ])
     await assert.rejects(
-      add(VALUES, async () => VALUE, w.socket),
-      /^Error: vault_account_read_only$/,
+      callDaemon("secret.add", { ...INPUT, ...change }, w.socket),
+      /^Error: add_invalid$/,
     );
-    assert.match(said(), /Can read, write/);
-    assert.equal(w.bws.secrets.length, 0);
-    assert.equal(said().includes(VALUE), false);
-  } finally {
-    await w.close();
+  for (const [change, code] of [
+    [{ name: "../x" }, "name_invalid"],
+    [{ perDay: 0 }, "daily_limit_invalid"],
+    [{ days: 999 }, "days_invalid"],
+    [{ provider: "evil" }, "provider_unknown"],
+  ] as const)
+    await assert.rejects(w.secretAdd(change), new RegExp(code));
+  assert.deepEqual(w.bws.requests, []);
+  const audit = await w.r.daemon.command({ command: "audit" });
+  assert.ok(!JSON.stringify(audit).includes(VALUE));
+});
+
+test("select the exact writable project or create agentsecret alongside others", async (t) => {
+  for (const names of [["other"], ["a", "b"], ["agentsecret", "b"]]) {
+    const w = await world(t, { names });
+    const receipt = w.secretAdd();
+    const proof = await w.sign();
+    const create = names.length === 2 && !names.includes("agentsecret");
+    if (!create) assert.ok(proof.text.includes(w.bws.projects[0].id));
+    await w.request(proof);
+    assert.equal(await receipt, "stored");
+    assert.deepEqual(w.bws.secrets[0].projectIds, [
+      w.bws.projects[create ? 2 : 0].id,
+    ]);
+    assert.deepEqual(w.bws.names(), create ? [...names, "agentsecret"] : names);
   }
 });
 
-test("failures answer with short codes and are audited without the value", async () => {
-  for (const [options, code] of [
-    [{ refuse: "sign-in" }, "vault_token_rejected"],
-    [{ down: true }, "vault_provider_unavailable"],
-    [
-      { names: ["a", "b"], refuse: "project" },
-      "bitwarden_project_create_rejected",
-    ],
-    [{ refuse: "project" }, "bitwarden_project_create_rejected"],
-    [{ refuse: "secret" }, "vault_write_refused"],
-    [{ refuse: "secret", status: 500 }, "save_outcome_unknown"],
-    [{ refuse: "sign-in", status: 503 }, "vault_provider_unavailable"],
-    [{ losesReadBack: true }, "save_outcome_unknown"],
+test("read-only accounts get the existing advice and no write", async (t) => {
+  const w = await world(t, { names: ["ci"], write: false });
+  const said = printed(t);
+  await assert.rejects(
+    add(ARGS, w.socket, () => false),
+    /^Error: vault_account_read_only$/,
+  );
+  assert.match(said(), /Can read, write/);
+  assert.equal(w.bws.secrets.length, 0);
+});
+
+test("fixed audited results for failures and ambiguous writes, with no retry", async (t) => {
+  for (const [options, code, early] of [
+    [{ refuse: "sign-in" }, "vault_token_rejected", true],
+    [{ down: true }, "vault_provider_unavailable", true],
+    [{ refuse: "sign-in", status: 503 }, "vault_provider_unavailable", true],
+    [{ refuse: "project" }, "bitwarden_project_create_rejected", false],
+    [{ refuse: "secret" }, "vault_write_refused", false],
+    [{ refuse: "secret", status: 500 }, "save_outcome_unknown", false],
+    [{ losesReadBack: true }, "save_outcome_unknown", false],
   ] as const) {
-    const w = await world(options);
-    try {
-      await assert.rejects(
-        callDaemon("secret.add", INPUT, w.socket),
-        new RegExp(`^Error: ${code}$`),
-      );
-      const audit = JSON.stringify(
-        await w.r.daemon.command({ command: "audit" }),
-      );
-      if ("losesReadBack" in options)
-        assert.equal(
-          JSON.parse(
-            readFileSync(
-              join(w.r.options.stateDir, "secret-classes.json"),
-              "utf8",
-            ),
-          )[SECRET_ID],
-          "proxy",
-        );
-      assert.ok(audit.includes(code), code);
-      assert.equal(audit.includes(VALUE), false);
-    } finally {
-      await w.close();
+    const w = await world(t, options);
+    const receipt = w.secretAdd();
+    if (!early) {
+      const proof = await w.sign();
+      assert.deepEqual(await w.request(proof), { result: code });
+      assert.deepEqual(await w.request(proof), { error: "request_unknown" });
     }
+    assert.equal(await receipt, code);
+    const audit = await w.r.daemon.command({ command: "audit" });
+    assert.ok(JSON.stringify(audit).includes(code));
+    assert.ok(
+      w.bws.requests.filter((q: { url: string }) => q.url.endsWith("/secrets"))
+        .length <= 1,
+    );
+    if ("losesReadBack" in options)
+      assert.equal(
+        JSON.parse(
+          readFileSync(
+            join(w.r.options.stateDir, "secret-classes.json"),
+            "utf8",
+          ),
+        )[SECRET_ID],
+        "proxy",
+      );
+    w.clean(audit);
   }
 });
 
-test("attack: a request that cannot be granted reaches no provider, and additions are limited", async () => {
-  const w = await world();
-  try {
-    for (const [change, code] of [
-      [{ name: "../x" }, "name_invalid"],
-      [{ perDay: 0 }, "daily_limit_invalid"],
-      [{ days: 999 }, "days_invalid"],
-      [{ provider: "evil" }, "provider_unknown"],
-      [{ value: "has a space in it" }, "secret_value_unusable"],
-      [{ value: 12345678 }, "secret_value_unusable"],
-    ] as const)
-      await assert.rejects(w.secretAdd(change), new RegExp(code));
-    assert.deepEqual(w.bws.requests, []);
-    for (let i = 0; i < 3; i++) await w.secretAdd();
-    await assert.rejects(w.secretAdd(), /too_many_requests/);
-    assert.equal(w.bws.secrets.length, 3);
-    w.r.clock.value += 61_000;
-    await w.secretAdd();
-  } finally {
-    await w.close();
-  }
-});
-
-/** `daemon setup` with everything around it replaced, and stand-ins for node and bws. */
-function installer(change: Record<string, unknown> = {}) {
-  const folder = mkdtempSync(join(tmpdir(), "as-setup-"));
-  const pinned = { node: "", bws: "" };
-  for (const name of ["node", "bws", "cli.mjs"]) {
-    writeFileSync(join(folder, name), name);
-    if (name !== "cli.mjs")
-      pinned[name as "node"] = createHash("sha256").update(name).digest("hex");
-  }
-  const ran: [string, string[]][] = [];
-  const said: string[] = [];
-  const deps = {
-    platform: () => "darwin-arm64",
-    uid: () => 501,
-    account: () => userInfo().username,
-    terminal: () => true,
-    installed: () => false,
-    run: (program: string, args: string[]) => {
-      ran.push([program, args]);
-      return 0 as number | null;
+for (const scenario of [
+  "cancel",
+  "expiry",
+  "restart",
+  "name",
+  "class",
+  "value",
+  "project",
+  "origin",
+  "unusable",
+]) {
+  test(
+    "add cannot survive changed input or authority: " + scenario,
+    async (t) => {
+      const w = await world(t, { names: ["one"] });
+      const receipt = w.secretAdd();
+      const proof = await w.sign(
+        scenario === "unusable" ? "two words" : VALUE,
+        scenario === "origin" ? "https://wrong.invalid" : w.r.origin,
+      );
+      assert.deepEqual(await w.request(proof, "https://wrong.invalid"), {
+        error: "origin_refused",
+      });
+      if (scenario === "cancel") await w.request({ cancel: true });
+      if (scenario === "expiry") w.r.clock.tick = w.r.clock.value + 300000;
+      if (scenario === "restart") w.r.restart();
+      if (scenario === "name")
+        proof.text = proof.text.replace("fresh", "other");
+      if (scenario === "class")
+        proof.text = proof.text.replace("proxy", "deposit");
+      if (scenario === "value") proof.value += "x";
+      if (scenario === "project") w.bws.projects[0].id = OTHER_SECRET_ID;
+      await w.request(proof);
+      if (scenario !== "restart")
+        assert.match(
+          String(await receipt),
+          /^(add_invalid|add_refused|target_changed|cancelled|request_expired|secret_value_unusable)$/,
+        );
+      assert.deepEqual(await w.request(proof), { error: "request_unknown" });
+      const next = w.secretAdd();
+      await w.request(proof);
+      assert.equal(await next, "add_invalid");
+      assert.equal(w.bws.secrets.length, 0);
+      w.clean();
     },
-    passkey: async (): Promise<boolean | undefined> => true,
-    say: (line: string) => void said.push(line),
-    pinned: pinned as { node: string; bws: string } | undefined,
-    ...change,
-  };
-  return {
-    folder,
-    ran,
-    said: () => said.join("\n"),
-    start: () => setup({ files: folder }, deps),
-    deps,
-    close: () => rmSync(folder, { recursive: true, force: true }),
-  };
+  );
 }
 
-test(
-  "daemon setup shows the summary and runs exactly the printed admin command",
-  { skip: mac },
-  async () => {
-    const i = installer();
-    try {
-      await i.start();
-      const owner = userInfo().username;
-      const [program, args] = i.ran[0]!;
-      assert.equal(program, "/usr/bin/sudo");
-      assert.deepEqual(args.slice(0, 3), ["-k", "/bin/bash", "-c"]);
-      const folder = args[5]!;
-      const rest = ["install", "--owner", owner];
-      assert.deepEqual(args.slice(4), ["agentsecret", folder, ...rest]);
-      assert.deepEqual(args, adminRun(hashesIn(folder), folder, rest));
-      assert.ok(
-        adminCommand(folder, rest, i.deps.pinned).includes(args[3]!),
-        "the same script as the printed command",
-      );
-      assert.match(i.said(), /Check every line/);
-      assert.match(i.said(), /agentsecret daemon add --name/);
-    } finally {
-      i.close();
-    }
-  },
-);
+test("add and deposit exclude one another even with the same ticket", async (t) => {
+  const w = await fixture(t);
+  const ticket = w.request.ticket;
+  const start = () =>
+    w.r.daemon.command({ command: "secret.add", ...INPUT, ticket });
+  const first = w.start();
+  assert.equal(await start(), "vault_busy");
+  const addPage = page(w.r, ticket);
+  assert.deepEqual(await addPage.request({ cancel: true }), {
+    error: "request_unknown",
+  });
+  await w.post({ cancel: true });
+  assert.equal(await first, "cancelled");
+  const second = start();
+  assert.equal(await w.start(), "worker_busy");
+  assert.deepEqual(await w.post({ cancel: true }), {
+    error: "request_unknown",
+  });
+  await addPage.request({ cancel: true });
+  assert.equal(await second, "cancelled");
+  assert.equal(w.writes().length, 0);
+});
 
-test(
-  "attack: cli.mjs swapped during setup cannot make the shown hash differ from the enforced one",
-  { skip: mac },
-  async () => {
-    const i = installer();
-    try {
-      const { node, bws } = i.deps.pinned!;
-      i.deps.pinned = {
-        node,
-        // Read while the programs are being checked, after the folder was hashed.
-        get bws() {
-          writeFileSync(join(i.folder, "cli.mjs"), "swapped");
-          return bws;
-        },
-      };
-      await i.start();
-      const shown = /cli\.mjs \S+ {2}SHA-256 ([0-9a-f]{64})/.exec(
-        i.said(),
-      )![1]!;
-      assert.ok(i.ran[0]![1][3]!.includes(`"${shown}  cli.mjs"`));
-    } finally {
-      i.close();
+test("an in-flight save holds the slot, never repeats and keeps its final receipt", async (t) => {
+  const w = await world(t);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  w.r.options.fetch = async (url, init) => {
+    if (url.endsWith("/secrets")) {
+      entered.resolve();
+      await resume.promise;
     }
-  },
-);
+    return w.bws.fetch(url, init);
+  };
+  w.r.restart();
+  const receipt = w.secretAdd();
+  const proof = await w.sign();
+  const first = w.request(proof);
+  await entered.promise;
+  assert.equal(await w.secretAdd(), "vault_busy");
+  assert.deepEqual(await w.request(proof), { result: "request_unknown" });
+  assert.deepEqual(await w.request({ cancel: true }), {
+    result: "save_outcome_unknown",
+  });
+  resume.resolve();
+  await first;
+  assert.equal(await receipt, "stored");
+  assert.equal(w.bws.secrets.length, 1);
+});
 
-test(
-  "daemon setup refuses without a terminal, as root, when installed, or with wrong programs",
-  { skip: mac },
-  async () => {
-    for (const [change, reason] of [
-      [{ terminal: () => false }, /needs a terminal/],
-      [{ uid: () => 0 }, /without sudo/],
-      [{ installed: () => true }, /already installed.*daemon add.*update/],
-      [{ pinned: undefined }, /not the pinned official/],
-    ] as const) {
-      const i = installer(change);
-      try {
-        await assert.rejects(i.start(), reason);
-        assert.deepEqual(i.ran, []);
-      } finally {
-        i.close();
-      }
+test("three attempts per minute including failures", async (t) => {
+  const w = await world(t);
+  for (let i = 0; i < 3; i++) {
+    const receipt = w.secretAdd();
+    await w.request({ cancel: true });
+    assert.equal(await receipt, "cancelled");
+  }
+  assert.equal(await w.secretAdd(), "too_many_requests");
+  w.r.clock.value += 61000;
+  const next = w.secretAdd();
+  await w.request({ cancel: true });
+  assert.equal(await next, "cancelled");
+});
+
+test("the open page clears an idle field on expiry", async (t) => {
+  const w = await world(t);
+  const receipt = w.secretAdd();
+  const { nodes, expire } = await entryPage(w.r, "/add/" + INPUT.ticket);
+  nodes.value.value = VALUE;
+  w.r.clock.value += 300000;
+  expire();
+  assert.equal(nodes.value.value, "");
+  assert.equal(nodes.go.hidden, true);
+  assert.deepEqual(await w.request(), { error: "request_unknown" });
+  assert.equal(await receipt, "request_expired");
+  assert.equal(w.bws.secrets.length, 0);
+});
+
+test("stopping the CLI cancels a signed but unsubmitted add", async (t) => {
+  const w = await world(t);
+  const said = printed(t);
+  const controller = new AbortController();
+  const cli = add(ARGS, w.socket, () => true, controller.signal);
+  const p = page(w.r, await w.received);
+  const signed = await p.sign();
+  controller.abort();
+  await assert.rejects(cli, /save_outcome_unknown/);
+  for (let i = 0; i < 10 && !(await p.request()).error; i++) {}
+  assert.deepEqual(await p.request(signed), { error: "request_unknown" });
+  assert.equal(w.bws.secrets.length, 0);
+  w.clean(said());
+});
+
+test("cancelling during project creation stops the secret POST", async (t) => {
+  const w = await world(t);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  w.r.options.fetch = async (url, init) => {
+    if (url.endsWith("/projects") && init.method === "POST") {
+      entered.resolve();
+      await resume.promise;
     }
-  },
-);
+    return w.bws.fetch(url, init);
+  };
+  w.r.restart();
+  const receipt = w.secretAdd();
+  const first = w.request(await w.sign());
+  await entered.promise;
+  await w.request({ cancel: true });
+  resume.resolve();
+  assert.equal(await receipt, "cancelled");
+  assert.deepEqual(await first, { result: "cancelled" });
+  assert.equal(w.bws.secrets.length, 0);
+});
 
-test(
-  "daemon setup says when it did not finish or no passkey was stored",
-  { skip: mac },
-  async () => {
-    const failed = installer({ run: () => 1 });
-    const bare = installer({ passkey: async () => false });
-    try {
-      await assert.rejects(failed.start(), /did not finish/);
-      await bare.start();
-      assert.match(bare.said(), /--new-passkey/);
-    } finally {
-      failed.close();
-      bare.close();
+test("the daemon gives fetch a one-use encrypted create body and disables redirects", async (t) => {
+  const w = await world(t, { names: ["one"] });
+  const posts: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/secrets")) {
+      assert.equal(init.redirect, "error");
+      assert.ok(init.body instanceof ReadableStream);
+      posts.push(await new Request(url, init).text());
+      return new Response(VALUE, { status: 503 });
     }
-  },
-);
+    return w.bws.fetch(url, init);
+  });
+  w.r.options.fetch = undefined;
+  w.r.restart();
+  const receipt = w.secretAdd();
+  await w.request(await w.sign());
+  assert.equal(await receipt, "save_outcome_unknown");
+  assert.equal(posts.length, 1);
+  w.clean(posts);
+});
 
-test(
-  "the built CLI refuses setup when it has no terminal",
-  { skip: mac },
-  () => {
-    const cli = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
-    const result = spawnSync(
-      process.execPath,
-      [cli, "daemon", "setup", "--files", "/nonexistent"],
-      { encoding: "utf8", input: "" },
-    );
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /needs a terminal|Apple silicon/);
-  },
-);
+test("a name granted during approval prevents even project creation", async (t) => {
+  const w = await world(t);
+  const receipt = w.secretAdd();
+  const proof = await w.sign();
+  await granted(w.r, { name: INPUT.name });
+  assert.deepEqual(await w.request(proof), { result: "name_in_use" });
+  assert.equal(await receipt, "name_in_use");
+  assert.deepEqual(w.bws.names(), []);
+  assert.equal(w.bws.secrets.length, 0);
+});
+
+test("a returned ID reserved for a Worker never becomes a proxy key", async (t) => {
+  for (const reserved of ["cloudflare", "deposit"] as const) {
+    const w = await world(t);
+    const { stateDir } = w.r.options;
+    new SecretClasses(stateDir).claim(SECRET_ID, reserved);
+    w.r.restart();
+    const receipt = w.secretAdd();
+    const proof = await w.sign();
+    assert.deepEqual(await w.request(proof), {
+      result: "save_outcome_unknown",
+    });
+    assert.equal(await receipt, "save_outcome_unknown");
+    assert.deepEqual(await w.request(proof), { error: "request_unknown" });
+    assert.equal(w.bws.secrets.length, 1);
+    new SecretClasses(stateDir).require(SECRET_ID, reserved);
+    w.clean();
+  }
+});

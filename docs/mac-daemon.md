@@ -111,7 +111,15 @@ Add a new key with one command:
 agentsecret daemon add --name openai-main --provider openai --per-day 500 --days 30
 ```
 
-It asks for the key without showing it, stores it in Bitwarden as a secret called `openai-main`, and opens the usual request to approve with Touch ID. If you do not approve in time, the secret stays in Bitwarden and the command prints the `daemon grant` line that asks again. The daemon can create secrets. It cannot show, change or delete a secret. It takes three new keys a minute.
+The command opens the daemon's approval page and prints its address. Check the same random `.localhost` name and port `:47640` you used at enrolment. If you see a terminal prompt for the key, stop. Use matching versions of the CLI and daemon.
+
+1. Check the name, permanent `proxy` class, provider, Bitwarden server, organization and project ID. If a new project is needed, the page says it will create `agentsecret`. The daemon checks the destination again before saving.
+2. Type the key only in the masked field. Touch ID approves one create with that exact entry. The CLI sends only public choices and a page ticket. It accepts no key through arguments, standard input, the environment or a file.
+3. The command finishes when storage is confirmed. The browser opens a separate grant for the new secret ID. Check the provider paths, daily limit and expiry before approving access. If the grant fails or expires, the key stays in Bitwarden. Use its ID with `daemon grant` below.
+
+An add or Worker deposit can wait for approval for five minutes. Only one can be pending at a time. Cancel on the page or stop the waiting command before the write. Expiry and daemon restart discard pending approvals. The daemon allows three add attempts per minute.
+
+Only `stored` confirms a save. A write already sent cannot be cancelled. After `save_outcome_unknown` or a lost connection, check Bitwarden before requesting another approval. The daemon never retries the write. It cannot show, change or delete the key.
 
 For a key that is already in Bitwarden:
 
@@ -173,8 +181,7 @@ If `HTTP_PROXY` or `http_proxy` is set, a program may send calls for `127.0.0.1`
 - **An address other than the printed one.** An old or false page, for example at plain `localhost:47640`, can show anything. It cannot approve a grant, but it could show a false code during the install.
 - **Time without the service.** In safe mode, or when an administrator has switched the service off, launchd may not hold the ports, and the daemon cannot notice that afterwards. Uninstall and install again before you approve anything.
 - **The passkey is not proven to be a Touch ID key.** Browsers do not vouch for that. The code you type proves only that it is the key made on the page you saw.
-- **A key typed into `daemon add` passes through your terminal and the `agentsecret` process you run.** A hostile program running as you could read it there, or replace either one. For a valuable key, add it in Bitwarden itself and use `daemon grant`.
-- **Any program running as you can ask `daemon add`** to store a value of its own, and to create the `agentsecret` project if there is none. It cannot use the key without your Touch ID, so read the name and ID before you approve.
+- **A watched browser, screen or clipboard** can still expose a key. Use a trusted browser and check the address before typing. Any program running as you can request an add or deposit, so check the operation and destination before approving.
 - **Anything with admin rights** gets everything the daemon holds, including the token's right to write.
 - **FileVault is not required.** Without it, someone who takes the Mac can read the Bitwarden token from the disk. Limit the machine account to one project, and revoke its token if the Mac is lost.
 - **Prompts and replies** pass through the daemon but are never logged. The log holds the time, grant name, result and duration.
