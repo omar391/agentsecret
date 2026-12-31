@@ -21,6 +21,25 @@ const secretRefValueSchema = {
   additionalProperties: false,
 };
 
+/**
+ * Offered to hosted connectors only: a CLI login on the agent's machine can use
+ * `agentsecret credential issue` or `credential exec` directly.
+ */
+export const pickupTool = {
+  name: "request_secret_pickup",
+  description:
+    "For work that needs the key itself (for example an environment variable for a program), where the owner allows it for this alias. Prefer proxy_http_request, which never exposes the key. First run `agentsecret credential key` in your container and pass its recipient_key. The first call may return approval_required with an approval_url for the owner. After approval this returns a one-time pickup_code, valid for five minutes, that only that container can redeem with `agentsecret credential pickup`. The key itself is never returned here; do not print it.",
+  inputSchema: {
+    type: "object",
+    required: ["secret_alias", "recipient_key"],
+    properties: {
+      secret_alias: { type: "string" },
+      recipient_key: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const tools = [
   {
     name: "list_available_secrets",
@@ -308,7 +327,7 @@ export const tools = [
   {
     name: "proxy_http_request",
     description:
-      "Perform a policy-authorized HTTPS request. The broker applies the owner-selected credential sink and returns the permitted result. For a body-placeholder alias, include exactly one {{AGENTSECRET_SECRET}} marker as a whole JSON string/value slot or in text/plain; the broker substitutes only after authorization. Supply an absolute public HTTPS URL.",
+      "Perform a policy-authorized HTTPS request. The broker applies the owner-selected credential sink and returns the permitted result: the status only, owner-selected fields, or the full JSON reply (see each alias's reply in list_available_secrets). Text that looks like a credential is withheld and counted in redactionsCount. For a body-placeholder alias, include exactly one {{AGENTSECRET_SECRET}} marker as a whole JSON string/value slot or in text/plain; the broker substitutes only after authorization. Supply an absolute public HTTPS URL.",
     inputSchema: {
       type: "object",
       required: ["secret_alias", "url"],

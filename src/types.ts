@@ -104,6 +104,12 @@ export interface SecretPolicy {
    * only be proxied; a release-only workload cannot use it and a proxy workload cannot release it.
    */
   release?: ReleasePolicy;
+  /**
+   * Owner opt-in: an agent the owner approved may receive this alias's key, through a CLI login
+   * with the `secrets:release` right or a one-time pickup code from the hosted MCP connector.
+   * Whoever receives it can read and copy it. Absent (the default) means it is only ever proxied.
+   */
+  agentRelease?: true;
   /** Set when a `secrets:configure` CLI login created this alias; cleared by a dashboard edit. */
   createdVia?: ConfiguredBy;
 }

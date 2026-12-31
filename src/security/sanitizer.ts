@@ -1,15 +1,7 @@
 import { Buffer } from "node:buffer";
 
-/**
- * Inspect the full upstream response before projecting any fields. Never return
- * scrubbed material, headers, or a whole subtree authorized by a parent key.
- */
-export function allowResponseFields(
-  raw: string,
-  headers: Headers,
-  targets: string[],
-  fields: string[] | "status_only" = "status_only",
-): Record<string, unknown> | null {
+/** Parse a response and refuse it if any form of the injected secret appears anywhere in it. */
+function inspectResponse(raw: string, headers: Headers, targets: string[]) {
   let payload: unknown;
   let originalJson: string | undefined;
   try {
@@ -24,6 +16,20 @@ export function allowResponseFields(
       .redactionsCount
   )
     throw new Error("unsafe_upstream_response");
+  return payload;
+}
+
+/**
+ * Inspect the full upstream response before projecting any fields. Never return
+ * scrubbed material, headers, or a whole subtree authorized by a parent key.
+ */
+export function allowResponseFields(
+  raw: string,
+  headers: Headers,
+  targets: string[],
+  fields: string[] | "status_only" = "status_only",
+): Record<string, unknown> | null {
+  const payload = inspectResponse(raw, headers, targets);
   if (fields === "status_only") return null;
   if (!payload || typeof payload !== "object" || Array.isArray(payload))
     throw new Error("invalid_response_object");
@@ -43,6 +49,56 @@ export function allowResponseFields(
   )
     throw new Error("unsafe_upstream_response");
   return result;
+}
+
+/** Names that may hold a credential, whatever its value looks like. */
+export const CREDENTIAL_NAME =
+  /token|password|secret|credential|session|api[_-]?key|private[_-]?key|authorization|cookie/i;
+
+/**
+ * Owner opt-in (`response_fields: "full_json"`): the whole JSON reply, nested values included.
+ *
+ * A reply holding any form of the injected secret, or a well-known credential pattern, is refused
+ * as a whole. What only looks like another credential (text under a credential-like name, or a
+ * long high-entropy word) is withheld in place and counted, so one opaque id does not cost the
+ * caller the rest of the reply. Numbers under such names (for example token prices) pass.
+ */
+export function fullJsonResponse(
+  raw: string,
+  headers: Headers,
+  targets: string[],
+): { data: unknown; redactionsCount: number } {
+  const payload = inspectResponse(raw, headers, targets);
+  if (!payload || typeof payload !== "object")
+    throw new Error("invalid_response_object");
+  if (hasKnownCredential(raw) || hasKnownCredential(JSON.stringify(payload)))
+    throw new Error("unsafe_upstream_response");
+  let withheld = 0;
+  const withhold = (node: unknown, named: boolean): unknown => {
+    if (typeof node === "string" && named && node) {
+      withheld++;
+      return "[REDACTED:CREDENTIAL_FIELD]";
+    }
+    if (Array.isArray(node)) return node.map((item) => withhold(item, named));
+    if (node === null || typeof node !== "object") return node;
+    const copy: Record<string, unknown> = Object.create(null);
+    for (const [key, value] of Object.entries(node))
+      copy[key] = withhold(value, named || CREDENTIAL_NAME.test(key));
+    return copy;
+  };
+  const scanned = scrubSecretsFromPayload(withhold(payload, false), targets);
+  // Check the exact text that will cross the boundary.
+  const text = JSON.stringify(scanned.sanitized);
+  if (scrubSecretsFromPayload(text, targets, false).redactionsCount)
+    throw new Error("unsafe_upstream_response");
+  return {
+    data: scanned.sanitized,
+    redactionsCount: withheld + scanned.redactionsCount,
+  };
+}
+
+function hasKnownCredential(text: string): boolean {
+  return KNOWN_CREDENTIAL_PATTERNS.some(({ regex }) => text.search(regex) >= 0);
 }
 
 // Well-known credential pattern regular expressions

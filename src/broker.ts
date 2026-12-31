@@ -12,7 +12,11 @@ import type { Envelope } from "./vaults/encryption";
 import type { VaultConnection } from "./types";
 import { resolveSecret } from "./vaults/manager";
 import { hash, HttpError, readText, random } from "./security/primitives";
-import { allowResponseFields } from "./security/sanitizer";
+import {
+  allowResponseFields,
+  CREDENTIAL_NAME,
+  fullJsonResponse,
+} from "./security/sanitizer";
 import { isSsrfTarget, validateRequestPolicy } from "./security/policy";
 import { pinnedFetch } from "./security/pinned-fetch";
 import { CONNECTOR_REVIEW_PATH } from "./security/connector";
@@ -28,7 +32,7 @@ type BodyTemplate = {
 };
 export type BrokerPolicy = SecretPolicy & {
   body_templates?: Record<string, BodyTemplate>;
-  response_fields?: string[] | "status_only";
+  response_fields?: string[] | "status_only" | "full_json";
 };
 export type AuthorizedProxy = {
   intentRecorded?: true;
@@ -138,6 +142,7 @@ function validateBrokerRules(policy: BrokerPolicy) {
   if (
     response_fields !== undefined &&
     response_fields !== "status_only" &&
+    response_fields !== "full_json" &&
     (!Array.isArray(response_fields) ||
       !response_fields.length ||
       response_fields.length > 64 ||
@@ -145,9 +150,7 @@ function validateBrokerRules(policy: BrokerPolicy) {
         (field) =>
           typeof field !== "string" ||
           !NAME.test(field) ||
-          /token|password|secret|credential|session|api[_-]?key|private[_-]?key|authorization|cookie/i.test(
-            field,
-          ),
+          CREDENTIAL_NAME.test(field),
       ))
   )
     throw new HttpError(400, "invalid_response_fields");
@@ -309,6 +312,8 @@ export function validatePolicy(input: unknown): BrokerPolicy {
   )
     throw new HttpError(400, "invalid_secret_write_policy");
   const release = validateReleasePolicy(p.release);
+  if (p.agentRelease !== undefined && typeof p.agentRelease !== "boolean")
+    throw new HttpError(400, "invalid_release_policy");
   validateBrokerRules(p);
   return {
     alias: p.alias,
@@ -327,6 +332,7 @@ export function validatePolicy(input: unknown): BrokerPolicy {
     body_templates: p.body_templates,
     response_fields: p.response_fields,
     release,
+    ...(p.agentRelease && { agentRelease: true as const }),
   };
 }
 const CLOUDFLARE_ID = /^[0-9a-f]{32}$/;
@@ -746,7 +752,10 @@ export async function sendAuthorizedProxy(
     !response.body &&
     (method === "HEAD" || [204, 205, 304].includes(response.status));
   const statusOnly =
-    redirect || bodyless || !Array.isArray(policy.response_fields);
+    redirect ||
+    bodyless ||
+    !policy.response_fields ||
+    policy.response_fields === "status_only";
   const jsonType =
     mediaType === "application/json" ||
     /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType);
@@ -767,13 +776,21 @@ export async function sendAuthorizedProxy(
     throw new HttpError(502, "unsupported_response_encoding");
   }
   let data: unknown;
+  let redactionsCount = 0;
   try {
-    data = allowResponseFields(
-      raw,
-      response.headers,
-      redactionTargets,
-      statusOnly ? "status_only" : policy.response_fields,
-    );
+    if (!statusOnly && policy.response_fields === "full_json")
+      ({ data, redactionsCount } = fullJsonResponse(
+        raw,
+        response.headers,
+        redactionTargets,
+      ));
+    else
+      data = allowResponseFields(
+        raw,
+        response.headers,
+        redactionTargets,
+        statusOnly ? "status_only" : (policy.response_fields as string[]),
+      );
   } catch {
     throw new HttpError(502, "unsafe_upstream_response");
   }
@@ -782,6 +799,6 @@ export async function sendAuthorizedProxy(
     ...(redirect ? { redirectBlocked: true } : {}),
     headers: {},
     data,
-    redactionsCount: 0,
+    redactionsCount,
   };
 }

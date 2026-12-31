@@ -12,7 +12,7 @@ const FAQS = [
   },
   {
     q: "How does AgentSecret prevent the LLM from leaking credentials?",
-    a: "The API exposes aliases and approved requests instead of raw credentials. Scope and destination policies limit what a compromised agent can ask for. The approved upstream is trusted; sanitization cannot stop every possible encoding of a secret by a malicious upstream.",
+    a: "By default the API exposes aliases and approved requests instead of raw credentials. If you choose to hand a key over for one alias, the agent you approve can read and copy it. Otherwise, scope and destination policies limit what a compromised agent can ask for. The approved upstream is trusted; sanitization cannot stop every possible encoding of a secret by a malicious upstream.",
   },
   {
     q: "Can I self-host AgentSecret or run on-premise?",

@@ -1,11 +1,11 @@
 # AgentSecret
 
 AgentSecret is a policy-bound secret broker for AI agents and developer tooling.
-An agent never receives a raw provider credential. Instead it asks the broker to
-perform an approved operation; the broker resolves the credential inside a
-trusted boundary, enforces the owner's policy, injects the secret into an
-allowlisted request, and returns a bounded, scrubbed result. Provider secrets
-stay reference-only to the agent.
+By default an agent never receives a raw provider credential. Instead it asks the
+broker to perform an approved operation; the broker resolves the credential inside
+a trusted boundary, enforces the owner's policy, injects the secret into an
+allowlisted request, and returns a bounded, scrubbed result. The owner can make an
+exception for one alias at a time: see [Handing a key to an agent](#handing-a-key-to-an-agent).
 
 This repository is the self-hostable product: a platform-neutral core, a Node
 HTTP server with durable local SQLite storage, the React dashboard, the
@@ -24,8 +24,9 @@ Cloudflare Worker wrapper supplies the same core over Durable Objects and Turso
 
 Agent sessions authenticate with DPoP (Demonstrating Proof of Possession)
 bound to the exact method and URL, and every account's authority state is
-isolated per tenant. Results are reference-only: secret values are never
-returned to the caller, only bounded metadata and scrubbed upstream responses.
+isolated per tenant. Results are reference-only: secret values are not returned
+to the caller, only bounded metadata and scrubbed upstream responses. Credential
+release, which the owner must turn on for an alias, is the one exception.
 
 ## Self-hosting
 
@@ -133,6 +134,61 @@ The MIT-licensed standalone CLI (`bin/agentsecret.js`, built to
 `dist/cli.mjs`) and the MCP companion let agents and scripts call the broker
 over HTTP with DPoP. A ready-to-use agent skill ships in
 `skills/agentsecret-cli`.
+
+### What an agent sees in a reply
+
+By default an agent gets only the upstream status. The owner can turn on **Full
+replies** for an alias under Policies. MCP and `agentsecret request` then return
+the whole JSON reply, nested values included, up to 512 KiB. A reply that contains
+the key in any known encoding, or a well-known credential format, is refused. Text
+under names such as `password` or `session_id`, and long random-looking words, are
+replaced with a `[REDACTED:...]` marker and counted in `redactionsCount`. Other
+private data in the reply does reach the agent.
+
+### Handing a key to an agent
+
+Some programs need the key itself, for example in an environment variable. The
+owner can turn on **Hand over key** for an alias under Policies. It is off by
+default and existing aliases are unchanged.
+
+> **Trade-off.** An agent that receives a key can read it, copy it and send it
+> anywhere, and so can every program in its container. The alias's domain, method
+> and path limits no longer hold it back. Revoking the agent stops new handovers but
+> does not take the key back: only changing the key at its provider does. Prefer
+> requests through the broker, and use a separate key with a spending limit for
+> cloud agents.
+
+With that setting on, there are two ways to get the key. Each also needs the
+owner's approval, and each handover is recorded in the audit log.
+
+1. **A CLI login.** The owner ticks "Allow this login to receive these keys" on the
+   approval page. The right lasts as long as the login.
+
+   ```sh
+   agentsecret login --server <origin> --device --release --tenant <id> --aliases AA_API
+   agentsecret credential exec --alias AA_API --env ARTIFICIAL_ANALYSIS_API_KEY -- npm start
+   agentsecret credential issue --alias AA_API --out-file /tmp/aa-key   # new 0600 file
+   ```
+
+2. **The hosted MCP connector.** A key returned by a tool would land in the model's
+   context and the chat transcript, so the tool returns a one-time code instead. The
+   code works for five minutes and only with a key that the CLI made in the agent's
+   own container, so reading it in the transcript is not enough. No CLI login is
+   needed. The owner approves once per alias and connection, separately from
+   approving requests.
+
+   ```sh
+   agentsecret credential key        # prints recipient_key
+   # MCP: request_secret_pickup {"secret_alias":"AA_API","recipient_key":"..."} -> pickup_code
+   agentsecret credential pickup --server <origin> --recipient <recipient_key> \
+     --code <pickup_code> --env ARTIFICIAL_ANALYSIS_API_KEY -- npm start
+   ```
+
+Changing either setting changes the alias's policy, so agents already connected to
+it must be approved again. Keys that stay on the owner's device (Bitwarden Password
+Manager, 1Password service accounts and LastPass) cannot be handed over. CI jobs
+keep their own path: `--workload` with a release trust rule and the alias's
+`release` setting.
 
 On Macs with Apple silicon, `agentsecret daemon` runs a separate local service that
 adds AI keys to requests under grants approved with Touch ID, so programs never

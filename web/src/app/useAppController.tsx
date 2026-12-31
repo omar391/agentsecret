@@ -247,6 +247,8 @@ export function useAppController() {
       };
       /** Owner-set CI release opt-in; kept as is when the form saves the alias again. */
       release?: Record<string, unknown>;
+      responseFields?: string[] | "status_only" | "full_json";
+      agentRelease?: boolean;
     }>
   >([]);
 
@@ -336,6 +338,7 @@ export function useAppController() {
       host: string;
       method: string;
       status: number;
+      event?: string;
     }>
   >([]);
 
@@ -445,6 +448,8 @@ export function useAppController() {
         connectionRevision: p.connectionRevision,
         findSelector: p.findSelector,
         ...(p.release ? { release: p.release } : {}),
+        ...(p.response_fields ? { responseFields: p.response_fields } : {}),
+        ...(p.agentRelease ? { agentRelease: true } : {}),
       })),
     );
     setPoliciesLoaded(true);
@@ -1021,11 +1026,10 @@ export function useAppController() {
         };
       }
       const alias = newAlias.toUpperCase().trim();
-      // Saving an existing alias replaces it: carry its CI release opt-in over, which this form
-      // does not edit, so an edit never silently turns release off.
-      const existingRelease = policies.find(
-        (policy) => policy.alias === alias,
-      )?.release;
+      // Saving an existing alias replaces it: carry over its CI release opt-in and agent access,
+      // which this form does not edit, so an edit never silently turns them off.
+      const existing = policies.find((policy) => policy.alias === alias);
+      const existingRelease = existing?.release;
       const res = await fetch("/api/user/policies", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1055,6 +1059,10 @@ export function useAppController() {
               }
             : {}),
           ...(existingRelease ? { release: existingRelease } : {}),
+          ...(existing?.responseFields
+            ? { response_fields: existing.responseFields }
+            : {}),
+          ...(existing?.agentRelease ? { agentRelease: true } : {}),
         }),
       });
       if (!res.ok) throw new Error("Policy rejected");
@@ -1075,6 +1083,29 @@ export function useAppController() {
     } catch {
       setDashboardNotice(
         "Policy was not saved. Check your session and policy fields.",
+      );
+    }
+  };
+
+  /** Turn an alias's full replies or key handover on or off; nothing else about it changes. */
+  const handleAgentAccess = async (
+    alias: string,
+    agentAccess: { fullReply: boolean; keyRelease: boolean },
+  ) => {
+    try {
+      const res = await fetch("/api/user/policies", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alias, agentAccess }),
+      });
+      if (!res.ok) throw new Error("Agent access update rejected");
+      await refreshPolicies();
+      setDashboardNotice(
+        "Agent access saved. Agents already connected to this alias must be approved again.",
+      );
+    } catch {
+      setDashboardNotice(
+        "Agent access was not saved. Keys kept only on your own device cannot be handed over.",
       );
     }
   };
@@ -1462,6 +1493,7 @@ export function useAppController() {
     handleFulfillPrivateInput,
     handleFindSecret,
     handleAddPolicy,
+    handleAgentAccess,
     handleUpdateLoginLocator,
     handleApproveExecutor,
     handleIssueBrowserGrant,

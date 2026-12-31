@@ -597,7 +597,7 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
   assert.equal(policyPostCount, 1, "padded URL input is refused before POST");
 });
 
-test("saving an existing alias from the policy form keeps its CI release opt-in", async (t) => {
+test("saving an existing alias from the policy form keeps its release and reply opt-ins", async (t) => {
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;
   const release = {
@@ -612,6 +612,7 @@ test("saving an existing alias from the policy form keeps its CI release opt-in"
     },
   };
   const saved = [];
+  const patched = [];
   globalThis.window = {
     location: {
       search: "?view=dashboard&tab=policies",
@@ -635,6 +636,10 @@ test("saving an existing alias from the policy form keeps its CI release opt-in"
       saved.push(JSON.parse(options.body));
       return Response.json({ success: true });
     }
+    if (url === "/api/user/policies" && options.method === "PATCH") {
+      patched.push(JSON.parse(options.body));
+      return Response.json({ success: true });
+    }
     if (url === "/api/user/policies")
       return Response.json({
         policies: [
@@ -648,6 +653,7 @@ test("saving an existing alias from the policy form keeps its CI release opt-in"
             secretId: "11111111-2222-4333-8444-555555555555",
             connectionRevision: 1,
             release,
+            response_fields: "full_json",
           },
         ],
       });
@@ -705,6 +711,28 @@ test("saving an existing alias from the policy form keeps its CI release opt-in"
   assert.deepEqual(saved[0].release, release);
   assert.equal(saved[1].alias, "NEW_ALIAS");
   assert.equal(Object.hasOwn(saved[1], "release"), false);
+  assert.equal(saved[0].response_fields, "full_json");
+  assert.equal(Object.hasOwn(saved[1], "response_fields"), false);
+
+  // Handing over a key asks first; nothing is sent until the owner confirms.
+  const button = (label) =>
+    renderer.root
+      .findAllByType("button")
+      .find((item) => [item.children].flat().join("") === label);
+  await act(async () => button("Hand over key: off").props.onClick());
+  assert.equal(patched.length, 0);
+  await act(async () => button("Allow").props.onClick());
+  await act(async () => button("Full replies: on").props.onClick());
+  assert.deepEqual(patched, [
+    {
+      alias: "CF_STAGING_RELEASE",
+      agentAccess: { fullReply: true, keyRelease: true },
+    },
+    {
+      alias: "CF_STAGING_RELEASE",
+      agentAccess: { fullReply: false, keyRelease: false },
+    },
+  ]);
 });
 
 test("owner approves a public executor and issues a short-lived protected action grant", async (t) => {

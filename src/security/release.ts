@@ -1,5 +1,12 @@
 /**
- * Credential release for trusted CI workloads (`secrets:release`).
+ * Credential release (`secrets:release`): the one path where a caller receives a key itself.
+ *
+ * Three callers can reach it, each off until the owner turns it on: a trusted CI workload (its
+ * trust rule plus the alias's `release`), an approved CLI login (the release right ticked on the
+ * approval page plus the alias's `agentRelease`), and a hosted MCP connector (`agentRelease` plus
+ * its own approval). A connector never gets the value in a tool result, which would put it in the
+ * model's context and transcript. It gets a one-time code bound to a key the CLI beside the agent
+ * holds, and only that CLI can exchange the code.
  *
  * A workload federated from a release trust rule can ask for the value of an alias whose policy
  * opts in with `release`. A static release hands out the stored value. A cloudflare-mint release
@@ -13,7 +20,15 @@ import { authority } from "../state/authority-kernel";
 import { resolveSecret } from "../vaults/manager";
 import type { Envelope } from "../vaults/encryption";
 import { pinnedFetch } from "./pinned-fetch";
-import { HttpError, json, random } from "./primitives";
+import {
+  hash,
+  HttpError,
+  json,
+  random,
+  reference,
+  referenceTenant,
+} from "./primitives";
+import { verifyProof } from "../../protocol/dpop";
 
 export const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
 const CLOUDFLARE_ID = /^[0-9a-f]{32}$/;
@@ -116,6 +131,8 @@ export async function deleteCloudflareToken(
   throw new HttpError(502, "release_upstream_unavailable");
 }
 
+const PICKUP_PREFIX = "pk1";
+
 type Target = {
   policy: SecretPolicy;
   vault: Envelope | null;
@@ -123,9 +140,9 @@ type Target = {
     ({ id: string; revision: number } & Record<string, unknown>) | null;
 };
 
-async function storedValue(principal: Principal, target: Target, env: Env) {
+async function storedValue(tenant: string, target: Target, env: Env) {
   const value = await resolveSecret(
-    principal.tenant,
+    tenant,
     target.policy,
     target.vault,
     env,
@@ -164,19 +181,91 @@ export async function releaseIssue(
   env: Env,
 ): Promise<Response> {
   exactKeys(input, "alias");
+  return release(
+    principal.tenant,
+    { op: "release_issue", principal, alias: input.alias },
+    { principal },
+    env,
+  );
+}
+
+/**
+ * MCP tool `request_secret_pickup`: a one-time code for the holder of `recipient_key`. The code
+ * is safe to show in a transcript, because redeeming it needs that key.
+ */
+export async function createPickup(
+  principal: Principal,
+  input: { secret_alias?: unknown; recipient_key?: unknown },
+  env: Env,
+) {
+  await authority(env, principal.tenant, {
+    op: "rate",
+    key: "release-pickup:" + principal.connectorGrantId,
+    limit: 20,
+  });
+  const code = reference(PICKUP_PREFIX, principal.tenant);
+  const { expiresAt } = await authority<{ expiresAt: number }>(
+    env,
+    principal.tenant,
+    {
+      op: "release_pickup_create",
+      principal,
+      alias: String(input.secret_alias ?? "").toUpperCase(),
+      recipient: input.recipient_key,
+      codeHash: await hash(code),
+    },
+  );
+  return {
+    pickup_code: code,
+    expires_at: expiresAt,
+    next: "Run in the container that made recipient_key: agentsecret credential pickup --recipient <recipient_key> --code <pickup_code> (--out-file <new path> | --env <NAME> -- <command> [args]). The code works once. Never print the key.",
+  };
+}
+
+/** POST /api/agent/credentials/pickup {code}, with a DPoP proof from the recipient key. */
+export async function redeemPickup(
+  request: Request,
+  input: Record<string, unknown>,
+  requestHash: string,
+  env: Env,
+): Promise<Response> {
+  exactKeys(input, "code");
+  const proof = await verifyProof(request, undefined, requestHash);
+  const tenant = referenceTenant(input.code, PICKUP_PREFIX);
+  await authority(env, tenant, {
+    op: "rate",
+    key:
+      "release-redeem:" +
+      (await hash(request.headers.get("CF-Connecting-IP") || "local")),
+    limit: 20,
+  });
+  return release(
+    tenant,
+    {
+      op: "release_pickup_redeem",
+      codeHash: await hash(input.code as string),
+      proof,
+    },
+    { pickupKey: proof.jkt },
+    env,
+  );
+}
+
+/** Record the release, resolve or mint the value, settle the record, then answer with the value. */
+async function release(
+  tenant: string,
+  begin: { op: string } & Record<string, unknown>,
+  owner: { principal: Principal } | { pickupKey: string },
+  env: Env,
+): Promise<Response> {
   const credentialId = "crd_" + random(24);
   const issued = await authority<
     Target & { expiresAt: number; kind: "static" | "cloudflare-mint" }
-  >(env, principal.tenant, {
-    op: "release_issue",
-    principal,
-    alias: input.alias,
-    credentialId,
-  });
+  >(env, tenant, { ...begin, credentialId });
   const complete = (outcome: "issued" | "failed", childTokenId?: string) =>
-    authority(env, principal.tenant, {
+    authority(env, tenant, {
       op: "release_complete",
-      principal,
+      ...owner,
       credentialId,
       outcome,
       ...(childTokenId && { childTokenId }),
@@ -184,7 +273,7 @@ export async function releaseIssue(
   let value: string;
   let childTokenId: string | undefined;
   try {
-    const stored = await storedValue(principal, issued, env);
+    const stored = await storedValue(tenant, issued, env);
     if (issued.kind === "cloudflare-mint") {
       const child = await mintCloudflareToken(
         stored,
@@ -207,7 +296,7 @@ export async function releaseIssue(
     // The child was minted but could not be recorded: delete it now rather than hand out a
     // credential the broker cannot revoke or clean up.
     if (childTokenId)
-      await storedValue(principal, issued, env)
+      await storedValue(tenant, issued, env)
         .then((parent) =>
           deleteCloudflareToken(
             parent,
@@ -252,7 +341,7 @@ export async function releaseRevoke(
   });
   if (decision.status !== "delete_child")
     return json({ status: decision.status });
-  const parent = await storedValue(principal, decision, env);
+  const parent = await storedValue(principal.tenant, decision, env);
   await deleteCloudflareToken(
     parent,
     decision.accountId,

@@ -5,6 +5,7 @@ import type {
   Principal,
   Proof,
   ProxyRequestParams,
+  ReleasePolicy,
   SecretPolicy,
   VaultConnection,
 } from "../types";
@@ -149,6 +150,16 @@ function assertProxyable(policy: SecretPolicy) {
   if (policy.release?.kind === "cloudflare-mint")
     throw new HttpError(403, "release_only_alias");
 }
+/** A one-time pickup code handed to a connector, redeemable only by the named key's holder. */
+type ReleasePickup = {
+  grantId: string;
+  alias: string;
+  /** Thumbprint of the key whose holder may redeem the code. */
+  jkt: string;
+};
+const RELEASE_PICKUP_TTL = 300;
+/** An alias without CI release settings hands an approved agent the stored value. */
+const AGENT_RELEASE = { kind: "static", maxTtlSeconds: 900 } as const;
 const RELEASE_ID = /^crd_[A-Za-z0-9_-]{32}$/;
 /** Released credential records outlive their credential so cleanup and revoke can still act. */
 const RELEASE_RETENTION = 7 * 86400;
@@ -419,6 +430,9 @@ const AUTHORITY_OPERATIONS = [
   "release_complete",
   "release_revoke",
   "release_revoke_complete",
+  "release_pickup_create",
+  "release_pickup_redeem",
+  "update_policy_agent_access",
   "rate",
 ] as const;
 
@@ -971,9 +985,13 @@ export class AuthorityKernel {
     const p = c.principal as Principal;
     if (
       p?.connectorGrantId &&
-      !["authenticate", "policies", "agent_connections", "execute"].includes(
-        c.op,
-      )
+      ![
+        "authenticate",
+        "policies",
+        "agent_connections",
+        "execute",
+        "release_pickup_create",
+      ].includes(c.op)
     )
       throw new HttpError(403, "connector_operation_forbidden");
     switch (c.op) {
@@ -1317,16 +1335,21 @@ export class AuthorityKernel {
             reviewed.sessionExp,
           );
           if (
-            grant.scopes.includes(CONFIGURE_SCOPE) &&
+            (grant.scopes.includes(CONFIGURE_SCOPE) ||
+              grant.scopes.includes(RELEASE_SCOPE)) &&
             (grant.clientId !== DEVICE_CLIENT_ID || c.connector === true)
           )
             throw new HttpError(400, "invalid_scope");
           this.applyConfigureDecision(grant, c.configure, p);
+          this.applyReleaseDecision(grant, c.release, p);
           this.remove("consent:" + consentKey);
         } else if (
           grant.configure !== undefined ||
           c.configure !== undefined ||
-          (grant.kind === "code" && grant.scopes.includes(CONFIGURE_SCOPE))
+          c.release !== undefined ||
+          (grant.kind === "code" &&
+            (grant.scopes.includes(CONFIGURE_SCOPE) ||
+              grant.scopes.includes(RELEASE_SCOPE)))
         )
           throw new HttpError(400, "invalid_configure_grant");
         this.put(
@@ -1502,6 +1525,7 @@ export class AuthorityKernel {
           )
         )
           throw new HttpError(400, "invalid_alias_grant");
+        this.applyReleaseDecision(grant, c.release, p);
         grant.policyBindings = currentBindings;
         grant.exp = Math.min(grant.exp, parent.exp);
         grant.sessionExp = Math.min(
@@ -1693,9 +1717,12 @@ export class AuthorityKernel {
           rolling && grant.scopes.includes(CONFIGURE_SCOPE)
             ? grant.configure
             : undefined;
-        const grantedScopes = configure
-          ? grant.scopes
-          : grant.scopes.filter((scope) => scope !== CONFIGURE_SCOPE);
+        // Like configure, the release right needs a login the owner can list and revoke.
+        const grantedScopes = grant.scopes.filter(
+          (scope) =>
+            (scope !== CONFIGURE_SCOPE || !!configure) &&
+            (scope !== RELEASE_SCOPE || rolling),
+        );
         const family: DeviceGrant | undefined = rolling
           ? {
               clientId: grant.clientId,
@@ -2033,14 +2060,19 @@ export class AuthorityKernel {
         this.remove(consentKey);
         this.recordAudit(random(12), {
           at: new Date().toISOString(),
-          event: "connector_approval",
+          event:
+            approval.kind === "release"
+              ? "connector_release_approval"
+              : "connector_approval",
           decision,
           grantId: approval.grantId,
           clientId: grant.clientId,
           alias: approval.alias,
-          origin: approval.origin,
-          host: new URL(approval.origin).host,
-          method: approval.method,
+          ...(approval.kind !== "release" && {
+            origin: approval.origin,
+            host: new URL(approval.origin).host,
+            method: approval.method,
+          }),
           status: 200,
         });
         return true;
@@ -2673,6 +2705,7 @@ export class AuthorityKernel {
             connection.provider !== COMPANION_DELETE_PROVIDER
           )
             throw new HttpError(409, "provider_write_unsupported");
+          this.assertAgentReleasable(policy, connection.provider);
           saved = { ...policy, connectionRevision: connection.revision };
         }
         this.savePolicies([
@@ -2730,6 +2763,36 @@ export class AuthorityKernel {
         else delete next.findSelector;
         policies[index] = next;
         this.savePolicies(policies);
+        return true;
+      }
+      case "update_policy_agent_access": {
+        this.control(p);
+        const policies = this.get<SecretPolicy[]>("policies") || [];
+        const index = policies.findIndex((item) => item.alias === c.alias);
+        if (index < 0) throw new HttpError(404, "policy_not_found");
+        const next = { ...policies[index] } as SecretPolicy & {
+          response_fields?: unknown;
+        };
+        if (c.fullReply === true) next.response_fields = "full_json";
+        else if (next.response_fields === "full_json")
+          delete next.response_fields;
+        if (c.keyRelease === true) next.agentRelease = true;
+        else delete next.agentRelease;
+        this.assertAgentReleasable(
+          next,
+          (this.get<VaultConnection[]>("vault:connections") || []).find(
+            (item) => item.id === next.connectionId,
+          )?.provider,
+        );
+        policies[index] = next;
+        this.savePolicies(policies);
+        this.recordAudit(random(12), {
+          at: new Date().toISOString(),
+          event: "agent_access_changed",
+          alias: next.alias,
+          fullReply: next.response_fields === "full_json",
+          keyRelease: next.agentRelease === true,
+        });
         return true;
       }
       case "delete_policy":
@@ -4081,37 +4144,103 @@ export class AuthorityKernel {
         const session = this.releaseSession(p);
         const target = this.releaseTarget(session, String(c.alias || ""));
         if (c.op === "release_status") return { status: "ready" };
-        const credentialId = String(c.credentialId || "");
-        if (
-          !RELEASE_ID.test(credentialId) ||
-          this.getStored("release:" + credentialId)
-        )
-          throw new HttpError(400, "invalid_credential_id");
-        const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
-        const used = this.get<number>(usageKey) || 0;
-        if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
-        this.put(usageKey, used + 1, now() + 70 * 86400);
-        const release = target.policy.release!;
-        const at = now();
-        const record: ReleaseRecord = {
-          status: "issuing",
-          alias: target.policy.alias,
-          kind: release.kind,
-          agentId: session.agentId!,
-          policyBinding: JSON.stringify(target.policy),
-          ...(release.mint && { accountId: release.mint.accountId }),
-          createdAt: at,
-          expiresAt: at + release.maxTtlSeconds,
-        };
-        this.put(
-          "release:" + credentialId,
-          record,
-          record.expiresAt + RELEASE_RETENTION,
+        return this.beginRelease(target, session.agentId, c.credentialId);
+      }
+      case "release_pickup_create": {
+        // A connector never receives the value: it gets a code that only the holder of
+        // `recipient` (a key made by the CLI next to the agent) can exchange for it.
+        const session = this.session(p);
+        const grant =
+          session.connectorGrantId &&
+          this.connectorGrant(session.connectorGrantId);
+        if (!grant) throw new HttpError(403, "connector_session_required");
+        if (!session.scopes.includes("secrets:proxy"))
+          throw new HttpError(403, "insufficient_scope");
+        const jkt = String(c.recipient || "");
+        if (!/^[A-Za-z0-9_-]{43}$/.test(jkt))
+          throw new HttpError(400, "invalid_recipient");
+        const alias = String(c.alias || "");
+        const policy = this.agentReleasePolicy(session, alias);
+        if (!this.grantPolicyMatches(grant, policy))
+          throw new HttpError(403, "grant_policy_changed");
+        this.releaseVault(policy);
+        const approval = this.getOrCreateApproval(
+          session.connectorGrantId!,
+          grant.exp,
+          this.policyRevision(alias),
+          alias,
+          "",
+          "",
+          true,
+          "release",
         );
-        return { ...target, expiresAt: record.expiresAt, kind: release.kind };
+        if (approval.status === "denied")
+          throw new HttpError(403, "approval_denied");
+        if (approval.status !== "approved")
+          return new PendingApproval(approval.id);
+        const expiresAt = now() + RELEASE_PICKUP_TTL;
+        this.put(
+          "release-pickup:" + String(c.codeHash),
+          {
+            grantId: session.connectorGrantId!,
+            alias,
+            jkt,
+          } satisfies ReleasePickup,
+          expiresAt,
+        );
+        this.recordAudit(random(12), {
+          at: new Date().toISOString(),
+          event: "credential_pickup_created",
+          alias,
+          clientId: grant.clientId,
+          expiresAt,
+        });
+        return { expiresAt };
+      }
+      case "release_pickup_redeem": {
+        if (this.get("account:deleting"))
+          throw new HttpError(410, "account_deleted");
+        const key = "release-pickup:" + String(c.codeHash);
+        const pickup = this.get<ReleasePickup>(key);
+        const proof = c.proof as Proof;
+        // Someone who only read the code (it is in the agent's transcript) holds another key:
+        // they get the same answer as for an unknown code and cannot spend it either.
+        if (!pickup || !proof?.jti || proof.jkt !== pickup.jkt)
+          throw new HttpError(403, "invalid_pickup");
+        this.replay(proof);
+        const grant = this.connectorGrant(pickup.grantId);
+        const policy = (this.get<SecretPolicy[]>("policies") || []).find(
+          (item) => item.alias === pickup.alias,
+        );
+        if (
+          !grant ||
+          !policy?.agentRelease ||
+          !this.grantPolicyMatches(grant, policy) ||
+          this.getOrCreateApproval(
+            pickup.grantId,
+            grant.exp,
+            this.policyRevision(pickup.alias),
+            pickup.alias,
+            "",
+            "",
+            false,
+            "release",
+          ).status !== "approved"
+        )
+          throw new HttpError(403, "invalid_pickup");
+        this.remove(key);
+        return this.beginRelease(
+          this.releaseVault(policy)!,
+          "pickup:" + pickup.jkt,
+          c.credentialId,
+        );
       }
       case "release_complete": {
-        const session = this.releaseSession(p);
+        // A pickup has no session; its proof was checked when the code was redeemed.
+        const session =
+          typeof c.pickupKey === "string"
+            ? { agentId: "pickup:" + c.pickupKey }
+            : this.releaseSession(p);
         const credentialId = String(c.credentialId || "");
         const key = "release:" + credentialId;
         const record = this.getStored<ReleaseRecord>(key);
@@ -4531,23 +4660,110 @@ export class AuthorityKernel {
       throw new HttpError(503, "audit_unavailable");
     }
   }
-  /** A workload session federated from a `secrets:release` trust rule. */
-  private releaseSession(p: Principal): Session {
+  /**
+   * Keep the release right of an approved CLI login only when the login asked for it, a customer
+   * browser session ticked it, and an approved alias is opted in. Off in every other case.
+   */
+  private applyReleaseDecision(grant: Grant, decision: unknown, p: Principal) {
+    const policies = this.get<SecretPolicy[]>("policies") || [];
+    if (
+      decision === true &&
+      grant.scopes.includes(RELEASE_SCOPE) &&
+      grant.clientId === DEVICE_CLIENT_ID &&
+      !p.bootstrap &&
+      (grant.aliases || []).some(
+        (alias) =>
+          policies.find((policy) => policy.alias === alias)?.agentRelease,
+      )
+    )
+      return;
+    grant.scopes = grant.scopes.filter((scope) => scope !== RELEASE_SCOPE);
+  }
+  /** A key kept on the owner's device never reaches the broker, so it cannot be released. */
+  private assertAgentReleasable(policy: SecretPolicy, provider?: string) {
+    if (policy.agentRelease && provider && companionWriteProvider(provider))
+      throw new HttpError(409, "provider_release_unsupported");
+  }
+  /** Record one release before its value is resolved; `release_complete` settles it. */
+  private beginRelease(
+    target: NonNullable<ReturnType<AuthorityKernel["releaseVault"]>>,
+    agentId: string,
+    id: unknown,
+  ) {
+    const credentialId = String(id || "");
+    if (
+      !RELEASE_ID.test(credentialId) ||
+      this.getStored("release:" + credentialId)
+    )
+      throw new HttpError(400, "invalid_credential_id");
+    const usageKey = "usage:" + new Date().toISOString().slice(0, 7);
+    const used = this.get<number>(usageKey) || 0;
+    if (used >= this.limit()) throw new HttpError(429, "quota_exceeded");
+    this.put(usageKey, used + 1, now() + 70 * 86400);
+    const release: ReleasePolicy = target.policy.release ?? AGENT_RELEASE;
+    const at = now();
+    const record: ReleaseRecord = {
+      status: "issuing",
+      alias: target.policy.alias,
+      kind: release.kind,
+      agentId,
+      policyBinding: JSON.stringify(target.policy),
+      ...(release.mint && { accountId: release.mint.accountId }),
+      createdAt: at,
+      expiresAt: at + release.maxTtlSeconds,
+    };
+    this.put(
+      "release:" + credentialId,
+      record,
+      record.expiresAt + RELEASE_RETENTION,
+    );
+    return { ...target, expiresAt: record.expiresAt, kind: release.kind };
+  }
+  /**
+   * Who is asking for a release: a workload session federated from a `secrets:release` trust
+   * rule, or a rolling CLI login whose owner ticked the release right.
+   */
+  private releaseSession(p: Principal): Session & { agentId: string } {
     if (!p || p.bootstrap) throw new HttpError(401, "agent_session_required");
     const session = this.session(p);
+    if (session.deviceGrantId) {
+      if (
+        session.purpose !== "agent" ||
+        !session.scopes.includes(RELEASE_SCOPE) ||
+        !this.deviceSessionFamily(session)?.scopes.includes(RELEASE_SCOPE)
+      )
+        throw new HttpError(403, "insufficient_scope");
+      return { ...session, agentId: "device:" + session.deviceGrantId };
+    }
     if (
       session.purpose !== "agent" ||
       !session.agentId ||
-      session.deviceGrantId ||
       session.connectorGrantId ||
       session.scopes.length !== 1 ||
       session.scopes[0] !== RELEASE_SCOPE
     )
       throw new HttpError(403, "insufficient_scope");
-    return session;
+    return { ...session, agentId: session.agentId };
   }
-  /** The releasable alias a workload session may issue, or not_configured. */
+  /** The alias policy, if the owner lets approved agents receive its key. */
+  private agentReleasePolicy(session: Session, alias: string): SecretPolicy {
+    const policy = (this.get<SecretPolicy[]>("policies") || []).find(
+      (item) => item.alias === alias,
+    );
+    if (
+      !/^[A-Z][A-Z0-9_]{0,63}$/.test(alias) ||
+      !session.aliases?.includes(alias) ||
+      !policy?.agentRelease
+    )
+      throw new HttpError(404, "release_not_configured");
+    if (session.policyBindings?.[alias] !== JSON.stringify(policy))
+      throw new HttpError(403, "grant_policy_changed");
+    return policy;
+  }
+  /** The releasable alias a session may issue, or not_configured. */
   private releaseTarget(session: Session, alias: string) {
+    if (session.deviceGrantId)
+      return this.releaseVault(this.agentReleasePolicy(session, alias))!;
     const policy = (this.get<SecretPolicy[]>("policies") || []).find(
       (item) => item.alias === alias,
     );
@@ -5194,8 +5410,17 @@ export class AuthorityKernel {
     origin: string,
     method: string,
     create: boolean,
+    kind?: "release",
   ): ConnectorApproval {
-    const key = "connector-approval:" + grantId + ":" + alias + ":" + revision;
+    // Approving requests never approves handing over the key, or the reverse.
+    const key =
+      "connector-approval:" +
+      grantId +
+      ":" +
+      alias +
+      ":" +
+      revision +
+      (kind ? ":" + kind : "");
     const existing = this.get<string>(key);
     if (existing) {
       const approval = this.get<ConnectorApproval>(
@@ -5206,7 +5431,8 @@ export class AuthorityKernel {
         approval.id !== existing ||
         approval.grantId !== grantId ||
         approval.alias !== alias ||
-        approval.revision !== revision
+        approval.revision !== revision ||
+        approval.kind !== kind
       )
         throw new HttpError(403, "approval_not_found");
       return approval;
@@ -5219,6 +5445,7 @@ export class AuthorityKernel {
       revision,
       origin,
       method,
+      ...(kind && { kind }),
       status: "pending",
     };
     this.put("connector-review:" + approval.id, approval, exp);

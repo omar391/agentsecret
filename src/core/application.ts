@@ -40,6 +40,7 @@ import {
 import { cimdAdvertised, registerClient } from "../security/oauth-clients";
 import { federate } from "../security/oidc";
 import {
+  redeemPickup,
   releaseIssue,
   releaseRevoke,
   releaseStatus,
@@ -1502,6 +1503,16 @@ async function routes(
     return configureVaultConnect(request, env);
   if (path === "/api/agent/configure/aliases" && request.method === "POST")
     return configureAlias(request, env);
+  if (path === "/api/agent/credentials/pickup" && request.method === "POST") {
+    const text = await readText(request, 4 * 1024);
+    let input: Record<string, unknown>;
+    try {
+      input = JSON.parse(text);
+    } catch {
+      throw new HttpError(400, "invalid_credential_request");
+    }
+    return redeemPickup(request, input, await hash(text), env);
+  }
   if (
     [
       "/api/agent/credentials/issue",
@@ -1620,6 +1631,27 @@ async function routes(
     if (request.method === "PATCH") {
       return customerRoute(request, env, async ({ principal }) => {
         const input = (await body(request)) as Record<string, unknown>;
+        if (Object.hasOwn(input, "agentAccess")) {
+          const access = input.agentAccess as Record<string, unknown> | null;
+          if (
+            Object.keys(input).sort().join(",") !== "agentAccess,alias" ||
+            typeof input.alias !== "string" ||
+            !access ||
+            typeof access !== "object" ||
+            Object.keys(access).sort().join(",") !== "fullReply,keyRelease" ||
+            typeof access.fullReply !== "boolean" ||
+            typeof access.keyRelease !== "boolean"
+          )
+            throw new HttpError(400, "invalid_agent_access");
+          await authority(env, principal.tenant, {
+            op: "update_policy_agent_access",
+            principal,
+            alias: input.alias,
+            fullReply: access.fullReply,
+            keyRelease: access.keyRelease,
+          });
+          return json({ success: true });
+        }
         if (
           !input ||
           Array.isArray(input) ||

@@ -26,7 +26,11 @@ import {
   DEVICE_GRANT_IDLE_TTL,
   DEVICE_REFRESH_PREFIX,
 } from "./device-grants";
-import { CONFIGURE_SCOPE, parseConfigureForm } from "./configure";
+import {
+  CONFIGURE_SCOPE,
+  parseConfigureForm,
+  RELEASE_SCOPE,
+} from "./configure";
 import {
   externalClientName,
   externalRedirectMatches,
@@ -80,6 +84,28 @@ function configureFieldset(
         .join("; ")
     : "none";
   return `<fieldset><legend>Configure from this CLI (off unless ticked)</legend><p>Lets this CLI login create new aliases and link new vaults while the login lasts. It can never edit, widen or delete an existing alias, vault link, policy or trust rule. A created alias can send its credential only to the exact hosts listed here, with GET and HEAD only unless the host is also listed for writes. Revoking this login ends these rights at once; aliases it created stay and are marked in the dashboard.</p><label><input type="checkbox" name="configure" value="on"> Allow this login to create aliases and vault links</label><label>Destination hosts (exact hostnames, comma separated) <input name="configure_hosts" value="" autocomplete="off"></label><label>Hosts that may also receive write methods (subset of the above) <input name="configure_write_hosts" value="" autocomplete="off"></label><label>Existing vault items it may bind (one per line: vault-connection item-reference; empty means new values only) <textarea name="configure_items" rows="3"></textarea></label><p>Vault connections: ${list}</p></fieldset>`;
+}
+
+/** Default-off right to receive keys, on a CLI approval page. Names exactly what it covers. */
+function releaseFieldset(policies: SecretPolicy[]): string {
+  const aliases = policies
+    .filter((policy) => policy.agentRelease)
+    .map((policy) => policy.alias);
+  if (!aliases.length)
+    return `<p>This login also asked to receive keys. No alias listed here allows that, so it will only be able to send requests.</p>`;
+  return `<fieldset><legend>Hand over keys to this CLI (off unless ticked)</legend><p>Lets this login receive the key itself for ${escape(aliases.join(", "))}, if approved above, in a private file or a program's environment. The agent and every program in its container can then read, copy and send the key anywhere. The destination, method and path limits no longer hold it back, and revoking this login does not take the key back: only changing the key at its provider does.</p><label><input type="checkbox" name="release" value="on"> Allow this login to receive these keys</label></fieldset>`;
+}
+const releaseTicked = (input: Record<string, unknown>) =>
+  input.release === "on" || input.release === "true" || input.release === true;
+
+/** What an alias lets an agent see beyond the default, for the consent pages. */
+function agentAccess(policy: SecretPolicy & { response_fields?: unknown }) {
+  return (
+    (policy.response_fields === "full_json"
+      ? "; replies: the full JSON reply"
+      : "") +
+    (policy.agentRelease ? "; key: can be handed over after approval" : "")
+  );
 }
 
 function validateResource(value: unknown, origin: string): string | undefined {
@@ -241,7 +267,7 @@ export async function authorize(
             "secrets:write",
             // Only the AgentSecret CLI may ask; the owner still has to tick it.
             ...(clientId === DEVICE_CLIENT_ID && !connector
-              ? [CONFIGURE_SCOPE]
+              ? [CONFIGURE_SCOPE, RELEASE_SCOPE]
               : []),
           ]
         ).includes(scope),
@@ -336,7 +362,7 @@ export async function authorize(
       ? showing
           .map(
             (policy) =>
-              `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destination: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy, connector))}; connection: ${escape(connectionLabel(policy.connectionId))}${scopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
+              `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destination: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy, connector))}; connection: ${escape(connectionLabel(policy.connectionId))}${agentAccess(policy)}${scopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
           )
           .join("")
       : "<li>No currently configured aliases</li>";
@@ -358,7 +384,7 @@ export async function authorize(
     const clientName = externalClient?.name || client?.name || clientId;
     const verification = externalClient ? "<p>Unverified client</p>" : "";
     return html(
-      `<h1>Authorize ${escape(Array.from(clientName).slice(0, 120).join(""))}</h1><p>Redirect host: ${escape(new URL(redirectUri).host)}</p>${verification}<p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}.${terms} Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label>${scopes.includes(CONFIGURE_SCOPE) ? configureFieldset(reviewed.vaultConnections) : ""}<button>Authorize client</button></form>`,
+      `<h1>Authorize ${escape(Array.from(clientName).slice(0, 120).join(""))}</h1><p>Redirect host: ${escape(new URL(redirectUri).host)}</p>${verification}<p>Account: ${escape(account?.name || principal.tenant)}</p><p>Operation profile: HTTP secret proxy. Scopes: ${escape(scopes.join(", "))}.${terms} Editing a policy later requires fresh agent consent.</p><ul>${policyRows}</ul><form method="post" action="${escape(url.pathname + url.search)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(initialAliases)}" autocomplete="off"></label>${scopes.includes(CONFIGURE_SCOPE) ? configureFieldset(reviewed.vaultConnections) : ""}${scopes.includes(RELEASE_SCOPE) && rolling ? releaseFieldset(showing) : ""}<button>Authorize client</button></form>`,
     );
   }
   sameOrigin(request, true);
@@ -389,6 +415,8 @@ export async function authorize(
     requestDigest,
     connector,
     ...(configure && { configure }),
+    ...(scopes.includes(RELEASE_SCOPE) &&
+      releaseTicked(submitted) && { release: true }),
   });
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
@@ -771,6 +799,15 @@ export async function connectorReview(
     principal,
     id,
   });
+  if (approval.kind === "release") {
+    const decide =
+      approval.status === "pending"
+        ? `<form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Hand over the key</button><button name="decision" value="denied">Deny</button></form>`
+        : `<p>This request was ${approval.status}.</p>`;
+    return html(
+      `<h1>Hand over a key to an agent?</h1><ul><li>Client <strong>${escape(clientName)}</strong></li>${unverifiedClient ? `<li>Unverified client. Client ID: ${escape(unverifiedClient.id)}. Callback origin: ${escape(unverifiedClient.callbackOrigin)}</li>` : ""}<li>Alias <strong>${escape(approval.alias)}</strong></li></ul><p>The agent gets the key itself in its own container, not only its replies. It and every program there can then read, copy and send the key anywhere. The destination, method and path limits no longer hold it back, and disconnecting the client does not take the key back: only changing the key at its provider does.</p><p>The key is not shown in the chat. Approval applies to this alias while this connection and the alias's settings stay the same, so the agent can fetch the key again in that time.</p>${decide}`,
+    );
+  }
   const form =
     approval.status === "pending"
       ? `<p>Approval applies to this alias for the current policy revision${cliLogin ? " and lasts for this CLI login" : ""}. Allowed destinations are ${escape(policy.allowedDomains.join(", "))}. Allowed methods are ${escape(policy.allowedMethods.join(", "))}. Path rules (! excludes): ${escape(policy.pathPatterns?.join(", ") || "all paths")}.</p><form method="post" action="${CONNECTOR_REVIEW_PATH}?id=${id}"><input type="hidden" name="consent_id" value="${escape(consentId ?? "")}"><button name="decision" value="approved">Approve</button><button name="decision" value="denied">Deny</button></form>`
@@ -809,6 +846,7 @@ export async function deviceCode(
           "secrets:read",
           "secrets:write",
           CONFIGURE_SCOPE,
+          RELEASE_SCOPE,
         ].includes(scope),
     )
   )
@@ -887,6 +925,7 @@ export async function approveDevice(
     aliases,
     consentKey: input.consent_id,
     ...(configure && { configure }),
+    ...(releaseTicked(input) && { release: true }),
   });
   return json({ success: true });
 }
@@ -935,7 +974,7 @@ export async function deviceReview(
   const rows = reviewed.policies
     .map(
       (policy: SecretPolicy) =>
-        `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destinations: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy))}; connection: ${escape(connectionLabel(policy.connectionId))}${requestedScopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
+        `<li><strong>${escape(policy.alias)}</strong> — ${escape(policy.description)}; destinations: ${escape(policy.allowedDomains.join(", "))}; methods: ${escape(policy.allowedMethods.join(", "))}; credential sink: ${escape(credentialSink(policy))}; connection: ${escape(connectionLabel(policy.connectionId))}${agentAccess(policy)}${requestedScopes.includes("secrets:write") ? `; owner write grant: create ${policy.secretWrite?.create ? "yes" : "no"}, update ${policy.secretWrite?.update ? "yes" : "no"}, delete ${policy.secretWrite?.delete ? "yes" : "no"}` : ""}</li>`,
     )
     .join("");
   const selectableAliases = reviewed.policies
@@ -950,6 +989,6 @@ export async function deviceReview(
   const lifetime = rolling
     ? `First access token expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`
     : `Access expires ${new Date(reviewed.sessionExp * 1000).toISOString()}.`;
-  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. ${lifetime} Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p>${rolling ? `<p>${ROLLING_LOGIN_TERMS}</p>` : ""}<ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label>${requestedScopes.includes(CONFIGURE_SCOPE) && rolling ? configureFieldset(reviewed.vaultConnections) : ""}<button>Approve selected access</button></form>`;
+  const form = `<h1>Review device access</h1><p>Account: ${escape(account?.name || session.tenant)}</p><p>Client: ${escape(reviewed.grant.clientId)}. Requested scopes: ${escape(requestedScopes.join(", "))}. ${lifetime} Approval code expires ${new Date(reviewed.grant.exp * 1000).toISOString()}.</p>${rolling ? `<p>${ROLLING_LOGIN_TERMS}</p>` : ""}<ul>${rows || "<li>No configured aliases are eligible for the requested scopes</li>"}</ul><form method="post" action="/device"><input type="hidden" name="user_code" value="${escape(userCode)}"><input type="hidden" name="consent_id" value="${escape(consentId)}"><label>Approved aliases (comma separated) <input name="aliases" value="${escape(selectableAliases.join(","))}"></label>${requestedScopes.includes(CONFIGURE_SCOPE) && rolling ? configureFieldset(reviewed.vaultConnections) : ""}${requestedScopes.includes(RELEASE_SCOPE) && rolling ? releaseFieldset(reviewed.policies) : ""}<button>Approve selected access</button></form>`;
   return html(form);
 }

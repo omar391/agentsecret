@@ -45,7 +45,7 @@ export function AuditTab({ c }: { c: AppController }) {
                       <code className="code-inline">{log.alias}</code>
                     </td>
                     <td className="break">{log.host}</td>
-                    <td>{log.method}</td>
+                    <td>{log.method || log.event?.replace(/_/g, " ")}</td>
                     <td>
                       <span className={statusBadge(log.status)}>
                         {log.status}

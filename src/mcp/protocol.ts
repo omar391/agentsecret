@@ -16,8 +16,9 @@ import {
   random,
 } from "../security/primitives";
 import { ApprovalRequired, authority } from "../state/authority-kernel";
+import { createPickup } from "../security/release";
 import { execute, normalize } from "../broker";
-import { tools } from "./tools";
+import { pickupTool, tools } from "./tools";
 import { decryptConfig, type Envelope } from "../vaults/encryption";
 import { validateVault } from "../vaults/manager";
 import {
@@ -66,10 +67,13 @@ const connectionProviderForStore = {
   lastpass: null,
 } as const;
 
-const connectorTools = tools.filter(
-  ({ name }) =>
-    name === "list_available_secrets" || name === "proxy_http_request",
-);
+const connectorTools = [
+  ...tools.filter(
+    ({ name }) =>
+      name === "list_available_secrets" || name === "proxy_http_request",
+  ),
+  pickupTool,
+];
 
 function recordValue(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -154,7 +158,7 @@ export async function mcp(
         capabilities: { tools: {} },
         serverInfo: { name: "agentsecret", version: VERSION },
         instructions:
-          "Use aliases for authorized broker operations. Strict mode does not export credentials to local commands.",
+          "Use aliases for authorized broker operations. Credentials are not exported to local commands unless the owner allows it for an alias and approves the handover.",
       };
       break;
     case "ping":
@@ -186,6 +190,8 @@ export async function mcp(
               injectionType: SecretPolicy["injectionType"];
               headerName?: string;
               queryParamName?: string;
+              response_fields?: string[] | "status_only" | "full_json";
+              agentRelease?: true;
               connectionId?: string;
               connectionRevision?: number;
               secretWrite?: {
@@ -259,6 +265,8 @@ export async function mcp(
                             marker: SECRET_BODY_PLACEHOLDER,
                           }
                         : { type: policy.injectionType },
+                reply: policy.response_fields ?? "status_only",
+                ...(policy.agentRelease ? { key_release: true } : {}),
                 connection_status: connectionIsCurrent
                   ? "ready"
                   : policy.connectionId
@@ -927,6 +935,13 @@ export async function mcp(
           )
             throw new HttpError(400, "invalid_tool_arguments");
           value = await execute(args, principal, proof, digest, env, ctx);
+        } else if (
+          params.name === "request_secret_pickup" &&
+          principal.connectorGrantId
+        ) {
+          if (!hasOnlyArgumentKeys(args, ["secret_alias", "recipient_key"]))
+            throw new HttpError(400, "invalid_tool_arguments");
+          value = await createPickup(principal, args, env);
         } else if (params.name === "prepare_local_execution") {
           if (!hasOnlyArgumentKeys(args, ["secret_alias", "url"]))
             throw new HttpError(400, "invalid_tool_arguments");

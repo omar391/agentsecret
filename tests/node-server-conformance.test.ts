@@ -1172,7 +1172,7 @@ test("DCR publishes public connector metadata and preserves the Bearer-only boun
   ).json();
   assert.deepEqual(
     result.tools.map((tool: { name: string }) => tool.name).sort(),
-    ["list_available_secrets", "proxy_http_request"],
+    ["list_available_secrets", "proxy_http_request", "request_secret_pickup"],
   );
   const pending = await f.proxy(issued.access_token);
   assert.equal(pending.status, "approval_required");
@@ -1917,7 +1917,7 @@ test("connector access accepts a lowercase Bearer authentication scheme", async 
   );
 });
 
-test("hosted MCP connectors use Bearer only for configured MCP code exchanges and expose only the two permitted tools", async (t) => {
+test("hosted MCP connectors use Bearer only for configured MCP code exchanges and expose only the three permitted tools", async (t) => {
   const f = await hostedConnectorFixture(t);
   const unauthorized = await f.mcp("", "ping");
   assert.equal(unauthorized.status, 401);
@@ -2074,7 +2074,7 @@ test("hosted MCP connectors use Bearer only for configured MCP code exchanges an
   const listed = await (await f.mcp(issued.access_token, "tools/list")).json();
   assert.deepEqual(
     listed.result.tools.map(({ name }: { name: string }) => name),
-    ["list_available_secrets", "proxy_http_request"],
+    ["list_available_secrets", "proxy_http_request", "request_secret_pickup"],
   );
   const aliases = await f.tool(issued.access_token, "list_available_secrets");
   assert.deepEqual(

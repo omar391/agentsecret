@@ -73,5 +73,7 @@ export interface ConnectorApproval {
   revision: string;
   origin: string;
   method: string;
+  /** "release": the client may receive the key itself. Absent: it may send requests. */
+  kind?: "release";
   status: "pending" | "approved" | "denied";
 }

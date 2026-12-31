@@ -17,7 +17,8 @@ export function CompanionTab({ c }: { c: AppController }) {
 agentsecret login --server ${origin}${tenant} --device --aliases API_TOKEN`}</pre>
         </div>
         <p className="notice">
-          No OAuth token simulator or raw credential export is available.
+          A login can send requests but not receive keys, unless you turn on
+          "Hand over key" for an alias and tick it when approving the login.
         </p>
       </section>
     </>

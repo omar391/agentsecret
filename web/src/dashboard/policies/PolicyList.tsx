@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useState } from "react";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import type { AppController } from "../../app/useAppController";
 
 export function PolicyList({ c }: { c: AppController }) {
@@ -9,6 +10,7 @@ export function PolicyList({ c }: { c: AppController }) {
     editLoginUris,
     editLoginUsername,
     editingLoginAlias,
+    handleAgentAccess,
     handleUpdateLoginLocator,
     policies,
     policiesLoaded,
@@ -20,6 +22,12 @@ export function PolicyList({ c }: { c: AppController }) {
     setEditingLoginAlias,
     vaultConnections,
   } = c;
+  const [confirming, setConfirming] = useState<{
+    alias: string;
+    turnOn: "reply" | "key";
+    fullReply: boolean;
+    keyRelease: boolean;
+  } | null>(null);
   return (
     <div className="card">
       <div className="card-header">
@@ -55,6 +63,7 @@ export function PolicyList({ c }: { c: AppController }) {
                 <th>Description</th>
                 <th>Firewall</th>
                 <th>Locator</th>
+                <th>Agent access</th>
               </tr>
             </thead>
             <tbody>
@@ -112,10 +121,20 @@ export function PolicyList({ c }: { c: AppController }) {
                         "—"
                       )}
                     </td>
+                    <td>
+                      <AgentAccessButtons
+                        policy={p}
+                        onChange={(turnOn, next) =>
+                          turnOn
+                            ? setConfirming({ alias: p.alias, turnOn, ...next })
+                            : handleAgentAccess(p.alias, next)
+                        }
+                      />
+                    </td>
                   </tr>
                   {editingLoginAlias === p.alias && (
                     <tr>
-                      <td colSpan={7}>
+                      <td colSpan={8}>
                         <form
                           aria-label={`Edit login lookup ${p.alias}`}
                           onSubmit={handleUpdateLoginLocator}
@@ -211,6 +230,73 @@ export function PolicyList({ c }: { c: AppController }) {
           </table>
         </div>
       )}
+      {confirming && (
+        <ConfirmDialog
+          title={
+            confirming.turnOn === "key"
+              ? `Allow handing over the ${confirming.alias} key?`
+              : `Allow full replies for ${confirming.alias}?`
+          }
+          body={
+            confirming.turnOn === "key"
+              ? "An agent you approve gets the key itself in its own container. It and every program there can then read, copy and send the key anywhere, outside this alias's domain, method and path limits. Removing the agent later does not take the key back: only changing the key at its provider does. You still approve each agent before it gets the key."
+              : "Approved agents see the whole JSON reply from this alias's domains, not only the status or chosen fields. Replies that contain the key are refused, and text that looks like another credential is withheld, but private data in a reply will reach the agent."
+          }
+          confirmLabel="Allow"
+          onCancel={() => setConfirming(null)}
+          onConfirm={() =>
+            handleAgentAccess(confirming.alias, {
+              fullReply: confirming.fullReply,
+              keyRelease: confirming.keyRelease,
+            })
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+/** Two switches per alias, both off by default. Turning one on asks first; turning it off does not. */
+function AgentAccessButtons({
+  policy,
+  onChange,
+}: {
+  policy: AppController["policies"][number];
+  onChange: (
+    turnOn: "reply" | "key" | null,
+    next: { fullReply: boolean; keyRelease: boolean },
+  ) => void;
+}) {
+  const fullReply = policy.responseFields === "full_json";
+  const keyRelease = policy.agentRelease === true;
+  return (
+    <div className="stack-sm">
+      <button
+        className="btn btn-secondary btn-sm"
+        type="button"
+        aria-pressed={fullReply}
+        onClick={() =>
+          onChange(fullReply ? null : "reply", {
+            fullReply: !fullReply,
+            keyRelease,
+          })
+        }
+      >
+        Full replies: {fullReply ? "on" : "off"}
+      </button>
+      <button
+        className="btn btn-secondary btn-sm"
+        type="button"
+        aria-pressed={keyRelease}
+        onClick={() =>
+          onChange(keyRelease ? null : "key", {
+            fullReply,
+            keyRelease: !keyRelease,
+          })
+        }
+      >
+        Hand over key: {keyRelease ? "on" : "off"}
+      </button>
     </div>
   );
 }

@@ -352,6 +352,65 @@ test("response grants select only named scalar fields, including on errors", asy
   assert.equal((await f.call()).error, "unsafe_upstream_response");
 });
 
+test("full_json returns the nested reply and withholds what looks like a credential", async (t) => {
+  const f = fixture(
+    t,
+    validatePolicy({ ...read, response_fields: "full_json" }),
+  );
+  const models = [
+    {
+      id: "6f1c0a52-9d1e-4b7a-8c35-0a2f4be1d977",
+      name: "Model A",
+      scores: { index: 51.5, coding: null },
+      output_tokens_per_second: 90.25,
+      price_per_token: { input: 1, output: 2 },
+      open: true,
+    },
+  ];
+  f.respond = () => Response.json({ tier: "free", data: models });
+  const whole = await f.call();
+  assert.deepEqual(JSON.parse(JSON.stringify(whole.data)), {
+    tier: "free",
+    data: models,
+  });
+  assert.equal(whole.redactionsCount, 0);
+  f.respond = () => Response.json(models);
+  assert.equal((await f.call()).data.length, 1);
+
+  // Opaque values cost only themselves, not the rest of the reply.
+  f.respond = () =>
+    Response.json({
+      ok: true,
+      note: fresh,
+      login: { session_id: "short", scopes: ["a", 1] },
+      nested: { password: "hunter2" },
+    });
+  const partial = await f.call();
+  assert.deepEqual(JSON.parse(JSON.stringify(partial.data)), {
+    ok: true,
+    note: "[REDACTED:HIGH_ENTROPY_TOKEN]",
+    login: { session_id: "[REDACTED:CREDENTIAL_FIELD]", scopes: ["a", 1] },
+    nested: { password: "[REDACTED:CREDENTIAL_FIELD]" },
+  });
+  assert.equal(partial.redactionsCount, 3);
+
+  const refused = [
+    ...Object.values(echoes).map((echo) => ({ data: [{ deep: echo }] })),
+    { data: { [canary]: 1 } },
+    { data: ["ghp_" + "a1B2".repeat(9)] },
+    "text",
+  ];
+  for (const body of refused) {
+    f.respond = () => Response.json(body);
+    assert.equal((await f.call()).error, "unsafe_upstream_response");
+  }
+  f.respond = () => Response.json({ ok: 1 }, { headers: { etag: canary } });
+  assert.equal((await f.call()).error, "unsafe_upstream_response");
+  f.respond = () =>
+    new Response("<p>", { headers: { "Content-Type": "text/html" } });
+  assert.equal((await f.call()).error, "unsupported_response_type");
+});
+
 for (const [name, echo] of Object.entries(echoes)) {
   test("refuses " + name + " echoes even outside the allowlist", async (t) => {
     const f = fixture(t, { ...read, response_fields: ["answer"] });
