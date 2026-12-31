@@ -34,10 +34,13 @@ export async function createPickupKey(folder: string): Promise<string> {
       Date.now() - lstatSync(path.join(folder, name)).mtimeMs > STALE_MS
     )
       rmSync(path.join(folder, name), { force: true });
-  const pair = await createSigningPair();
-  const recipient = await calculateJwkThumbprint(
-    await exportJWK(pair.publicKey),
-  );
+  let pair: CryptoKeyPair;
+  let recipient: string;
+  // The thumbprint is passed back as an option value, which must not look like an option.
+  do {
+    pair = await createSigningPair();
+    recipient = await calculateJwkThumbprint(await exportJWK(pair.publicKey));
+  } while (recipient.startsWith("-"));
   writeFileSync(
     pickupFile(folder, recipient),
     JSON.stringify(await exportJWK(pair.privateKey)),
@@ -77,9 +80,11 @@ export function runWithSecret(
       env: { ...process.env, ...secret },
       stdio: "inherit",
     });
-    // Ctrl-C reaches the program through the terminal; a SIGTERM sent to us does not.
-    const stop = () =>
-      child.kill(exitCodeOnAbort() === 130 ? "SIGINT" : "SIGTERM");
+    // Ctrl-C in a terminal already reaches the program, and a second one can force-quit it.
+    const stop = () => {
+      if (exitCodeOnAbort() !== 130) child.kill("SIGTERM");
+      else if (!process.stdin.isTTY) child.kill("SIGINT");
+    };
     signal.addEventListener("abort", stop, { once: true });
     child.once("error", (error) => {
       signal.removeEventListener("abort", stop);

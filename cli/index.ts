@@ -777,7 +777,8 @@ async function credentials() {
     }
   }
   if (!stored || stored.server !== server || stored.expiresAt <= Date.now()) {
-    if (statusOnly || !process.stdin.isTTY)
+    // A login started from here could not ask for the right to receive keys.
+    if (statusOnly || command === "credential" || !process.stdin.isTTY)
       throw new Error(
         "Authenticate first with agentsecret login --server <origin> --device, or use request --workload for CI.",
       );
@@ -2631,7 +2632,14 @@ async function credentialCommand() {
     }
     if (!workload) {
       // A login the broker ended is cleared; one still stored only failed to renew this time.
-      if (load()) fail(5, "The saved login could not be used right now.");
+      let saved;
+      try {
+        saved = load();
+      } catch {
+        saved = null;
+      }
+      if (saved?.server === server)
+        fail(5, "The saved login could not be used right now.");
       else
         fail(
           4,

@@ -255,6 +255,8 @@ async function broker(t) {
   }
   return {
     dir,
+    env,
+    host,
     origin,
     request,
     owner,
@@ -369,6 +371,7 @@ test("a connector picks a key up through the CLI beside it, never in a tool resu
 
   const pickup = await ask();
   assert.match(pickup.pickup_code, /^pk1\./);
+  assert.ok(pickup.next.includes(`credential pickup --server ${f.origin} `));
   assert.equal(JSON.stringify(pickup).includes(SECRET), false);
 
   // The code alone is useless: another key cannot redeem it, and does not spend it.
@@ -464,6 +467,29 @@ test("a pickup code is single use, and dies with the opt-in or a denial", async 
   assert.equal((await redeem(first.pickup_code)).data.error, "invalid_pickup");
   await f.allow({});
   assert.equal((await redeem(second.pickup_code)).data.error, "invalid_pickup");
+
+  // Turned off while the value is being read: nothing leaves.
+  await f.allow({ keyRelease: true });
+  const racing = await f.connect();
+  await f.decide(await racing.tool("request_secret_pickup", args));
+  const third = await racing.tool("request_secret_pickup", args);
+  let turnedOff;
+  Object.defineProperty(f.env, "SECRET_AA_API", {
+    configurable: true,
+    get() {
+      turnedOff ??= f.host.dispatch("default", {
+        op: "update_policy_agent_access",
+        principal: { bootstrap: true, purpose: "control", scopes: ["admin"] },
+        alias: "AA_API",
+        fullReply: false,
+        keyRelease: false,
+      });
+      return SECRET;
+    },
+  });
+  const raced = await redeem(third.pickup_code);
+  assert.equal((await turnedOff).ok, true);
+  assert.deepEqual(raced, { status: 403, data: { error: "invalid_pickup" } });
 
   await f.allow({ keyRelease: true });
   const other = await f.connect();

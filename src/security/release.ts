@@ -196,6 +196,7 @@ export async function releaseIssue(
 export async function createPickup(
   principal: Principal,
   input: { secret_alias?: unknown; recipient_key?: unknown },
+  origin: string,
   env: Env,
 ) {
   await authority(env, principal.tenant, {
@@ -218,7 +219,7 @@ export async function createPickup(
   return {
     pickup_code: code,
     expires_at: expiresAt,
-    next: "Run in the container that made recipient_key: agentsecret credential pickup --recipient <recipient_key> --code <pickup_code> (--out-file <new path> | --env <NAME> -- <command> [args]). The code works once. Never print the key.",
+    next: `Run in the container that made recipient_key: agentsecret credential pickup --server ${origin} --recipient <recipient_key> --code <pickup_code> (--out-file <new path> | --env <NAME> -- <command> [args]). The code works once. Never print the key.`,
   };
 }
 

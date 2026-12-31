@@ -134,6 +134,8 @@ type ReleaseRecord = {
   alias: string;
   kind: "static" | "cloudflare-mint";
   agentId: string;
+  /** The connector connection a pickup came through; it must still stand when the value leaves. */
+  connectorGrantId?: string;
   policyBinding: string;
   accountId?: string;
   childTokenId?: string;
@@ -4233,6 +4235,7 @@ export class AuthorityKernel {
           this.releaseVault(policy)!,
           "pickup:" + pickup.jkt,
           c.credentialId,
+          pickup.grantId,
         );
       }
       case "release_complete": {
@@ -4251,6 +4254,20 @@ export class AuthorityKernel {
           record.status !== "issuing"
         )
           throw new HttpError(409, "credential_state_conflict");
+        // The owner may have disconnected the client or changed the alias while the value was
+        // being read. A pickup has no session, so its connection is checked here.
+        if (
+          c.outcome === "issued" &&
+          (record.connectorGrantId || record.agentId.startsWith("device:")) &&
+          ((record.connectorGrantId &&
+            !this.connectorGrant(record.connectorGrantId)) ||
+            this.bindPolicies([record.alias])[record.alias] !==
+              record.policyBinding)
+        )
+          throw new HttpError(
+            403,
+            record.connectorGrantId ? "invalid_pickup" : "grant_policy_changed",
+          );
         if (c.outcome === "issued") {
           const childTokenId =
             record.kind === "cloudflare-mint"
@@ -4689,6 +4706,7 @@ export class AuthorityKernel {
     target: NonNullable<ReturnType<AuthorityKernel["releaseVault"]>>,
     agentId: string,
     id: unknown,
+    connectorGrantId?: string,
   ) {
     const credentialId = String(id || "");
     if (
@@ -4707,6 +4725,7 @@ export class AuthorityKernel {
       alias: target.policy.alias,
       kind: release.kind,
       agentId,
+      ...(connectorGrantId && { connectorGrantId }),
       policyBinding: JSON.stringify(target.policy),
       ...(release.mint && { accountId: release.mint.accountId }),
       createdAt: at,
@@ -4828,6 +4847,11 @@ export class AuthorityKernel {
         credentialId,
         alias: record.alias,
         kind: record.kind === "cloudflare-mint" ? "minted" : "static",
+        via: record.agentId.startsWith("device:")
+          ? "cli_login"
+          : record.connectorGrantId
+            ? "connector"
+            : "ci",
         expiresAt: record.expiresAt,
       });
     } catch {

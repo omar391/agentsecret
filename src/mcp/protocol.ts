@@ -941,7 +941,12 @@ export async function mcp(
         ) {
           if (!hasOnlyArgumentKeys(args, ["secret_alias", "recipient_key"]))
             throw new HttpError(400, "invalid_tool_arguments");
-          value = await createPickup(principal, args, env);
+          value = await createPickup(
+            principal,
+            args,
+            env.PUBLIC_ORIGIN || new URL(request.url).origin,
+            env,
+          );
         } else if (params.name === "prepare_local_execution") {
           if (!hasOnlyArgumentKeys(args, ["secret_alias", "url"]))
             throw new HttpError(400, "invalid_tool_arguments");
