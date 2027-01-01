@@ -5,7 +5,7 @@ dashboard. It is not a security or compatibility specification.
 
 ## Direction
 
-White minimalism with a left-hand dashboard navigation. The interface should
+White minimalism with four dashboard pages: Keys, Vaults, Connect and Activity. The interface should
 read as a precise, quiet tool: plenty of white space, 1px hairlines, one ink
 colour for primary actions and a single emerald accent for state ("on",
 "allowed", "current page"). No decorative gradients, glow, stock photography
@@ -17,8 +17,9 @@ or invented metrics. Every number shown must come from the server.
   facts grid, how-it-works, integrations, plan, FAQ and footer. Under 900px the
   header links collapse into a menu button.
 - **Dashboard** (`src/dashboard/*`): `app-shell` grid with a 248px sidebar and
-  a sticky top bar. Under 900px the sidebar becomes an off-canvas drawer with a
-  scrim. Signed-out visitors see `AuthGate` (no data, no stand-in identity).
+  a sticky top bar that holds the account menu. Under 900px the sidebar becomes
+  a bottom tab bar and dialogs become bottom sheets. Keys is home: one list or
+  table of stored keys and what may use each. Signed-out visitors see `AuthGate` (no data, no stand-in identity).
 - **Server-rendered pages** (`/device`, OAuth consent, device review) use the
   inline shell in `src/security/primitives.ts` with the same palette; their CSP
   forbids external styles, fonts, images and scripts.

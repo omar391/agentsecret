@@ -21,7 +21,7 @@ export function LandingFooter({ c }: { c: AppController }) {
               type="button"
               onClick={() => {
                 setView("dashboard");
-                setActiveTab("oauth");
+                setActiveTab("connect");
               }}
             >
               Companion authorization

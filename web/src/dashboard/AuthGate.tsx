@@ -11,7 +11,7 @@ export function AuthGate({
 }) {
   const { setView, setShowAuthModal } = c;
   return (
-    <main className="landing-grid" style={{ minHeight: "calc(100vh - 34px)" }}>
+    <main className="landing-grid" style={{ minHeight: "100vh" }}>
       <div
         className="container"
         style={{ display: "grid", placeItems: "center", padding: "64px 16px" }}

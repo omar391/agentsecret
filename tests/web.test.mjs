@@ -28,56 +28,69 @@ await build({
 });
 const { default: App } = await import(output);
 
-test("simulator submits its displayed custom alias, follows tenant policies and exposes broker/transport errors", async (t) => {
+/** Visible text of a test instance, in document order. */
+const textOf = (node) =>
+  typeof node === "string" || typeof node === "number"
+    ? String(node)
+    : node.children.map(textOf).join("");
+const button = (renderer, label) =>
+  renderer.root
+    .findAllByType("button")
+    .find((item) => textOf(item).trim() === label);
+const press = async (renderer, label) => {
+  const target = button(renderer, label);
+  assert.ok(target, "no button: " + label);
+  await act(async () => target.props.onClick());
+};
+const labelled = (renderer, prefix) =>
+  renderer.root
+    .findAllByType("label")
+    .find((label) => textOf(label).trim().startsWith(prefix));
+const openKey = async (renderer, name) => {
+  const card = renderer.root
+    .findAllByProps({ className: "key-card" })
+    .find((item) => textOf(item).includes(name));
+  assert.ok(card, "no key: " + name);
+  await act(async () => card.props.onClick());
+};
+const openExistingKeyForm = async (renderer) => {
+  await press(renderer, "Add key");
+  await press(renderer, "Use a key already in your vault");
+};
+const type = async (node, value) =>
+  act(async () => node.props.onChange({ target: { value } }));
+const ruleForm = (renderer) =>
+  renderer.root.findByProps({ "aria-label": "Access rule" });
+const submitRule = async (renderer) =>
+  act(async () => {
+    await ruleForm(renderer).props.onSubmit({ preventDefault() {} });
+  });
+const byId = (renderer, id) =>
+  renderer.root.findAllByType("input").find((item) => item.props.id === id);
+const signedIn = (user = {}) =>
+  Response.json({
+    authenticated: true,
+    user: {
+      id: "synthetic-account",
+      name: "Synthetic User",
+      provider: "github",
+      plan: "free",
+      quotaUsed: 0,
+      quotaLimit: 10000,
+      ...user,
+    },
+  });
+/** Mount the dashboard on one tab against a fake API; restored when the test ends. */
+async function dashboard(t, tab, respond) {
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;
-  let currentTenant = "default";
-  let policies = [
-    {
-      alias: "API_TOKEN",
-      allowedDomains: ["api.github.com"],
-      allowedMethods: ["GET"],
-      description: "synthetic policy",
-    },
-  ];
-  let nextError = { status: 403, error: "policy_denied" };
-  let calls = 0;
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=simulator",
+      search: "?view=dashboard&tab=" + tab,
       origin: "https://broker.example.test",
     },
   };
-  globalThis.fetch = async (url, options = {}) => {
-    if (url === "/api/auth/me")
-      return Response.json({
-        authenticated: true,
-        user: {
-          id: currentTenant,
-          name: "Synthetic Operator",
-          provider: "operator",
-          plan: "self-hosted",
-          quotaUsed: 0,
-          quotaLimit: 100,
-          availableTenants: ["default", "other-tenant"],
-        },
-      });
-    if (url === "/api/user/policies") return Response.json({ policies });
-    if (url === "/api/operator/tenant") {
-      currentTenant = JSON.parse(options.body).tenant;
-      return Response.json({ success: true });
-    }
-    if (url === "/proxy") {
-      calls++;
-      assert.equal(JSON.parse(options.body).secret_alias, policies[0].alias);
-      if (nextError === null) throw new Error("synthetic transport failure");
-      return Response.json(
-        { error: nextError.error },
-        { status: nextError.status },
-      );
-    }
-    throw new Error("Unexpected UI fixture request: " + url);
-  };
+  globalThis.fetch = respond;
   let renderer;
   t.after(() => {
     if (renderer) act(() => renderer.unmount());
@@ -87,73 +100,77 @@ test("simulator submits its displayed custom alias, follows tenant policies and 
   await act(async () => {
     renderer = create(React.createElement(App));
   });
-  const alias = () =>
-    renderer.root.findByProps({ "aria-label": "Secret Alias" });
-  const execute = () =>
-    renderer.root
-      .findAllByType("button")
-      .find((button) => button.children.includes("Execute Blind Proxy"));
-  const simulatorAlert = (match) =>
+  return renderer;
+}
+
+test("a key's test request submits its alias and exposes broker and transport errors", async (t) => {
+  let nextError = { status: 403, error: "policy_denied" };
+  let calls = 0;
+  const renderer = await dashboard(
+    t,
+    "simulator",
+    async (url, options = {}) => {
+      if (url === "/api/auth/me") return signedIn();
+      if (url === "/api/user/policies")
+        return Response.json({
+          policies: [
+            {
+              alias: "API_TOKEN",
+              allowedDomains: ["api.github.com"],
+              allowedMethods: ["GET"],
+              pathPatterns: ["/repos/*", "/zen"],
+              description: "synthetic policy",
+            },
+          ],
+        });
+      if (url === "/api/user/vault-connections")
+        return Response.json({ providerCapabilities: {}, connections: [] });
+      if (url === "/api/user/keys") return Response.json({ keys: [], ci: [] });
+      if (url === "/proxy") {
+        calls++;
+        assert.deepEqual(JSON.parse(options.body), {
+          secret_alias: "API_TOKEN",
+          url: "https://api.github.com/zen",
+          method: "GET",
+        });
+        if (nextError === null) throw new Error("synthetic transport failure");
+        return Response.json(
+          { error: nextError.error },
+          { status: nextError.status },
+        );
+      }
+      throw new Error("Unexpected UI fixture request: " + url);
+    },
+  );
+  await openKey(renderer, "API_TOKEN");
+  await press(renderer, "Test");
+  const send = async () => {
+    const form = renderer.root
+      .findAllByType("form")
+      .find((item) => textOf(item).includes("Send request"));
+    await act(async () => form.props.onSubmit({ preventDefault() {} }));
+  };
+  const alertWith = (match) =>
     renderer.root
       .findAllByProps({ role: "alert" })
-      .find((node) => node.children.join("").includes(match));
-  assert.equal(alias().props.value, "API_TOKEN");
-  assert.equal(execute().props.disabled, false);
+      .find((node) => textOf(node).includes(match));
   for (const failure of [
     { status: 403, error: "policy_denied" },
     { status: 401, error: "invalid_token" },
     { status: 502, error: "vault_provider_unavailable" },
   ]) {
     nextError = failure;
-    await act(async () => {
-      await execute().props.onClick();
-    });
-    assert.equal(
-      simulatorAlert(failure.error).children.join(""),
-      failure.error,
-    );
+    await send();
+    assert.equal(textOf(alertWith(failure.error)), failure.error);
     assert.ok(
       JSON.stringify(renderer.toJSON()).includes("HTTP " + failure.status),
     );
   }
   nextError = null;
-  await act(async () => {
-    await execute().props.onClick();
-  });
-  assert.match(
-    simulatorAlert("Broker request failed").children.join(""),
-    /Broker request failed/,
-  );
+  await send();
+  assert.ok(alertWith("Broker request failed"));
   assert.ok(JSON.stringify(renderer.toJSON()).includes("Transport error"));
-  // There is no tenant selector left: the account is whatever the session says it is, so the only
-  // thing the simulator can do is re-read the policies the server reports for that account.
-  assert.equal(
-    renderer.root
-      .findAllByType("select")
-      .filter((node) => node.props.value === currentTenant).length,
-    0,
-  );
-  const remount = async () => {
-    await act(async () => renderer.unmount());
-    await act(async () => {
-      renderer = create(React.createElement(App));
-    });
-  };
-  policies = [{ ...policies[0], alias: "OTHER_API" }];
-  await remount();
-  assert.equal(alias().props.value, "OTHER_API");
-  await act(async () => {
-    await execute().props.onClick();
-  });
-  assert.equal(calls, 5);
-  policies = [];
-  await remount();
-  assert.equal(alias().props.value, "");
-  assert.equal(execute().props.disabled, true);
-  await act(async () => {
-    await execute().props.onClick();
-  });
-  assert.equal(calls, 5);
+  assert.equal(calls, 4);
 });
 
 test("public funnel omits simulated security proof and stale billing return UI", async (t) => {
@@ -200,206 +217,75 @@ test("public funnel omits simulated security proof and stale billing return UI",
   assert.ok(text.includes("How AgentSecret Works"));
 });
 
-test("legacy and unknown dashboard tabs fall back to Overview with the server allowance", async (t) => {
-  const originalWindow = globalThis.window;
-  const originalFetch = globalThis.fetch;
-  globalThis.window = {
-    location: {
-      search: "?view=dashboard&tab=billing",
-      origin: "https://broker.example.test",
-    },
-  };
-  globalThis.fetch = async (url) => {
+test("old and unknown tab names land on the new pages, with the server allowance", async (t) => {
+  let tab;
+  const respond = async (url) => {
     if (url === "/api/auth/me")
-      return Response.json({
-        authenticated: true,
-        user: {
-          id: "synthetic-account",
-          name: "Synthetic User",
-          provider: "github",
-          plan: "free",
-          quotaUsed: 37,
-          quotaLimit: 250,
-        },
-      });
-    if (url === "/api/user/policies") return Response.json({ policies: [] });
-    throw new Error("Unexpected UI fixture request: " + url);
-  };
-  let renderer;
-  t.after(() => {
-    if (renderer) act(() => renderer.unmount());
-    globalThis.window = originalWindow;
-    globalThis.fetch = originalFetch;
-  });
-  const renderForTab = async (tab) => {
-    globalThis.window.location.search = `?view=dashboard&tab=${tab}`;
-    if (renderer) await act(async () => renderer.unmount());
-    await act(async () => {
-      renderer = create(React.createElement(App));
-    });
-    const text = JSON.stringify(renderer.toJSON());
-    assert.ok(text.includes("Monthly Quota"));
-    const renderedText = (node) =>
-      typeof node === "string"
-        ? node
-        : Array.isArray(node)
-          ? node.map(renderedText).join("")
-          : node?.children
-            ? renderedText(node.children)
-            : "";
-    assert.ok(renderedText(renderer.toJSON()).includes("37 / 250"));
-    assert.ok(!text.includes("Billing & Quota"));
-    // The CLI defaults to the "default" tenant, so a customer's command must
-    // name the signed-in account or device approval cannot find the grant.
-    assert.equal(
-      renderer.root.findByProps({ "aria-label": "Companion login command" })
-        .props.value,
-      "agentsecret login --server https://broker.example.test --tenant synthetic-account",
-    );
-  };
-  await renderForTab("billing");
-  await renderForTab("unknown");
-});
-
-test("vault connections display capability status returned by the server", async (t) => {
-  const originalWindow = globalThis.window;
-  const originalFetch = globalThis.fetch;
-  globalThis.window = {
-    location: {
-      search: "?view=dashboard&tab=vaults",
-      origin: "https://broker.example.test",
-    },
-  };
-  globalThis.fetch = async (url) => {
-    if (url === "/api/auth/me")
-      return Response.json({
-        authenticated: true,
-        user: {
-          id: "synthetic-account",
-          name: "Synthetic User",
-          provider: "github",
-          plan: "free",
-          quotaUsed: 0,
-          quotaLimit: 10000,
-        },
-      });
+      return signedIn({ quotaUsed: 37, quotaLimit: 250 });
     if (url === "/api/user/policies") return Response.json({ policies: [] });
     if (url === "/api/user/vault-connections")
+      return Response.json({ providerCapabilities: {}, connections: [] });
+    if (url === "/api/user/keys") return Response.json({ keys: [], ci: [] });
+    throw new Error("Unexpected UI fixture request: " + url);
+  };
+  for (tab of ["billing", "unknown", "overview", "secrets"]) {
+    await t.test(tab, async (t) => {
+      const renderer = await dashboard(t, tab, respond);
+      assert.equal(textOf(renderer.root.findByType("h1")), "Keys");
+      assert.ok(button(renderer, "Connect a vault"));
+      await act(async () =>
+        renderer.root.findByProps({ "aria-label": "Account" }).props.onClick(),
+      );
+      assert.ok(
+        textOf(renderer.root).includes("37 of 250 requests used this month"),
+      );
+      assert.ok(!textOf(renderer.root).includes("Billing"));
+    });
+  }
+  const renderer = await dashboard(t, "oauth", respond);
+  // The CLI defaults to the "default" tenant, so a customer's command must
+  // name the signed-in account or device approval cannot find the grant.
+  assert.equal(
+    renderer.root.findByProps({ "aria-label": "Companion login command" }).props
+      .value,
+    "agentsecret login --server https://broker.example.test --tenant synthetic-account",
+  );
+});
+
+test("vaults are listed by type and key count, and say which types need a companion", async (t) => {
+  const renderer = await dashboard(t, "vaults", async (url) => {
+    if (url === "/api/auth/me") return signedIn();
+    if (url === "/api/user/policies") return Response.json({ policies: [] });
+    if (url === "/api/user/keys")
       return Response.json({
-        providerCapabilities: {
-          "bitwarden-secrets-manager": {
-            status: "implemented",
-            read: true,
-            create: true,
-            update: false,
-            conditionalUpdate: false,
-            verifyAfterWrite: true,
-            delete: false,
-            reason:
-              "Authenticated read, and create-only writes by the owner (dashboard or an owner-approved configure login) into the machine account's single project, verified by reading back. Agent writes, update and delete are unsupported.",
-          },
-          "bitwarden-password-manager": {
-            status: "requires-companion",
-            read: false,
-            create: false,
-            update: false,
-            conditionalUpdate: false,
-            verifyAfterWrite: false,
-            delete: false,
-            reason:
-              "The documented local bw CLI supports item get/create/edit with encoded JSON through stdin. Value-bearing output and whole-item replace require a trusted, account-bound companion with in-memory handling; no adapter is implemented.",
-          },
-          "onepassword-service-account": {
-            status: "requires-companion",
-            read: false,
-            create: false,
-            update: false,
-            conditionalUpdate: false,
-            verifyAfterWrite: false,
-            delete: false,
-            reason:
-              "The documented 1Password CLI supports scoped item CRUD using JSON templates on stdin. The protected companion adapter is not implemented; custom-field deletion is name-based, built-in fields cannot be deleted, JSON edits may overwrite passkeys, and conditional updates are not supported. This is not a Connect token.",
-          },
-          lastpass: {
-            status: "requires-companion",
-            read: true,
-            create: false,
-            update: false,
-            conditionalUpdate: false,
-            verifyAfterWrite: false,
-            delete: false,
-            reason:
-              "A dedicated account-bound local companion reads exact LastPass CLI item fields after cloud authorization and keeps the full item JSON in process memory. Writes, attachments, and unsupported fields remain disabled; live acceptance is still required.",
-          },
-        },
+        keys: [
+          { connectionId: "c1", reference: "r1", name: "ONE", savedAt: 10 },
+        ],
+        ci: [],
+      });
+    if (url === "/api/user/vault-connections")
+      return Response.json({
+        providerCapabilities: {},
         connections: [
-          {
-            id: "synthetic-connection",
-            alias: "personal",
-            provider: "onepassword-connect",
-            revision: 1,
-            capabilities: {
-              read: true,
-              create: true,
-              update: true,
-              conditionalUpdate: false,
-              verifyAfterWrite: true,
-              delete: false,
-            },
-          },
+          { id: "c1", alias: "personal", provider: "bitwarden", revision: 1 },
         ],
       });
     return new Response("not found", { status: 404 });
-  };
-  let renderer;
-  t.after(() => {
-    if (renderer) act(() => renderer.unmount());
-    globalThis.window = originalWindow;
-    globalThis.fetch = originalFetch;
   });
-  await act(async () => {
-    renderer = create(React.createElement(App));
-  });
-  const text = JSON.stringify(renderer.toJSON());
-  const availability = renderer.root.findByProps({
-    "aria-label": "Provider availability",
-  });
-  const renderedText = (node) =>
-    typeof node === "string" || typeof node === "number"
-      ? String(node)
-      : node.children.map(renderedText).join("");
-  const rows = availability
-    .findAllByType("li")
-    .map((row) => row.children.map(renderedText).join(""));
-  assert.match(text, /read; write available/);
   assert.ok(
-    rows.some(
-      (row) =>
-        row.includes("Bitwarden Secrets Manager") &&
-        row.includes("Read available · save available"),
-    ),
+    textOf(renderer.root).includes("Bitwarden Secrets Manager · 1 key"),
   );
-  assert.ok(
-    rows.some(
-      (row) =>
-        row.includes("Bitwarden Password Manager") &&
-        row.includes("Companion required") &&
-        row.includes("no adapter is implemented"),
-    ),
-  );
-  assert.ok(!rows.some((row) => row.includes("1Password Connect")));
-  assert.ok(
-    rows.some(
-      (row) =>
-        row.includes("1Password service account") &&
-        row.includes("Companion required"),
-    ),
-  );
-  assert.ok(
-    rows.some(
-      (row) => row.includes("LastPass") && row.includes("Companion required"),
-    ),
-  );
+  await press(renderer, "Add vault");
+  const options = renderer.root
+    .findByProps({ "aria-label": "Vault type" })
+    .findAllByType("option")
+    .map(textOf);
+  assert.deepEqual(options, [
+    "Bitwarden Secrets Manager",
+    "Bitwarden Password Manager (needs the companion on your computer)",
+    "1Password service account (needs the companion on your computer)",
+    "LastPass (needs the companion on your computer)",
+  ]);
 });
 
 test("policy form exposes a separate exact-reference delete grant", async (t) => {
@@ -409,7 +295,7 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
   let policyPostCount = 0;
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=keys",
       origin: "https://broker.example.test",
     },
   };
@@ -463,16 +349,8 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
   await act(async () => {
     renderer = create(React.createElement(App));
   });
-  const labelText = (node) =>
-    node.children
-      .map((child) =>
-        typeof child === "string"
-          ? child
-          : child?.children
-            ? labelText(child)
-            : "",
-      )
-      .join("");
+  await openExistingKeyForm(renderer);
+  const labelText = (node) => textOf(node).trim();
   const deleteGrantLabel = renderer.root
     .findAllByType("label")
     .find((label) =>
@@ -504,6 +382,9 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
       .findAllByType("input")
       .find((input) => input.props.placeholder === "MY_SERVICE_KEY")
       .props.onChange({ target: { value: "DELETE_ONLY" } });
+    byId(renderer, "rule-domains").props.onChange({
+      target: { value: "api.github.com" },
+    });
     const labelInput = (match) =>
       renderer.root
         .findAllByType("label")
@@ -523,24 +404,11 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
     labelInput("Exact password field label").props.onChange({
       target: { value: " password " },
     });
-    renderer.root
-      .findAllByType("select")
-      .find((select) => select.props["aria-label"] === "Credential placement")
-      .props.onChange({ target: { value: "body_placeholder" } });
   });
-  const policyForm = renderer.root
-    .findAllByType("form")
-    .find((form) =>
-      form
-        .findAllByType("button")
-        .some((button) => button.children.includes("+ Register Policy")),
-    );
-  assert.ok(policyForm);
-  await act(async () => {
-    await policyForm.props.onSubmit({ preventDefault() {} });
-  });
+  await submitRule(renderer);
   assert.equal(savedPolicy.alias, "DELETE_ONLY");
-  assert.equal(savedPolicy.injectionType, "body_placeholder");
+  assert.equal(savedPolicy.injectionType, "bearer");
+  assert.deepEqual(savedPolicy.allowedMethods, ["GET"]);
   assert.deepEqual(savedPolicy.secretWrite, {
     create: false,
     update: false,
@@ -555,6 +423,7 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
     fieldPath: " password ",
   });
   assert.equal(Object.hasOwn(savedPolicy, "value"), false);
+  await openExistingKeyForm(renderer);
   await act(async () => {
     renderer.root
       .findAllByType("label")
@@ -575,6 +444,9 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
       .findAllByType("input")
       .find((input) => input.props.placeholder === "MY_SERVICE_KEY")
       .props.onChange({ target: { value: "BAD_URI" } });
+    byId(renderer, "rule-domains").props.onChange({
+      target: { value: "api.github.com" },
+    });
     renderer.root
       .findAllByType("label")
       .find((label) => labelText(label).startsWith("Exact Connect item title"))
@@ -591,13 +463,12 @@ test("policy form exposes a separate exact-reference delete grant", async (t) =>
       .findByType("textarea")
       .props.onChange({ target: { value: " https://login.github.com " } });
   });
-  await act(async () => {
-    await policyForm.props.onSubmit({ preventDefault() {} });
-  });
+  await submitRule(renderer);
+  assert.ok(textOf(ruleForm(renderer)).includes("Check the login lookup"));
   assert.equal(policyPostCount, 1, "padded URL input is refused before POST");
 });
 
-test("saving an existing alias from the policy form keeps its release and reply opt-ins", async (t) => {
+test("editing a rule keeps its release and reply opt-ins; a new name never overwrites one", async (t) => {
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;
   const release = {
@@ -615,7 +486,7 @@ test("saving an existing alias from the policy form keeps its release and reply 
   const patched = [];
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=keys",
       origin: "https://broker.example.test",
     },
   };
@@ -681,48 +552,33 @@ test("saving an existing alias from the policy form keeps its release and reply 
   await act(async () => {
     renderer = create(React.createElement(App));
   });
-  const input = (placeholder) =>
-    renderer.root
-      .findAllByType("input")
-      .find((item) => item.props.placeholder === placeholder);
-  const submit = async (alias) => {
-    await act(async () => {
-      input("MY_SERVICE_KEY").props.onChange({ target: { value: alias } });
-      input("Provider reference").props.onChange({
-        target: { value: "11111111-2222-4333-8444-555555555555" },
-      });
-    });
-    const form = renderer.root
-      .findAllByType("form")
-      .find((item) =>
-        item
-          .findAllByType("button")
-          .some((button) => button.children.includes("+ Register Policy")),
-      );
-    await act(async () => {
-      await form.props.onSubmit({ preventDefault() {} });
-    });
-  };
-  // Editing the releasable alias keeps release on; a new alias gets none.
-  await submit("cf_staging_release");
-  await submit("NEW_ALIAS");
+  await openKey(renderer, "Vault key …5555");
+  await press(renderer, "Edit access");
+  // Agents know a rule by its name, so an edit cannot rename it.
+  assert.equal(byId(renderer, "rule-name").props.readOnly, true);
+  await submitRule(renderer);
+  await press(renderer, "Add another access rule");
+  await type(byId(renderer, "rule-name"), "cf_staging_release");
+  await type(byId(renderer, "rule-domains"), "api.cloudflare.com");
+  await submitRule(renderer);
+  assert.ok(textOf(ruleForm(renderer)).includes("already exists"));
+  assert.equal(saved.length, 1);
+  await type(byId(renderer, "rule-name"), "NEW_ALIAS");
+  await submitRule(renderer);
   assert.equal(saved.length, 2);
   assert.equal(saved[0].alias, "CF_STAGING_RELEASE");
   assert.deepEqual(saved[0].release, release);
+  assert.equal(Object.hasOwn(saved[0], "connectionRevision"), false);
   assert.equal(saved[1].alias, "NEW_ALIAS");
   assert.equal(Object.hasOwn(saved[1], "release"), false);
   assert.equal(saved[0].response_fields, "full_json");
   assert.equal(Object.hasOwn(saved[1], "response_fields"), false);
 
   // Handing over a key asks first; nothing is sent until the owner confirms.
-  const button = (label) =>
-    renderer.root
-      .findAllByType("button")
-      .find((item) => [item.children].flat().join("") === label);
-  await act(async () => button("Hand over key: off").props.onClick());
+  await press(renderer, "Hand over key: off");
   assert.equal(patched.length, 0);
-  await act(async () => button("Allow").props.onClick());
-  await act(async () => button("Full replies: on").props.onClick());
+  await press(renderer, "Allow");
+  await press(renderer, "Full replies: on");
   assert.deepEqual(patched, [
     {
       alias: "CF_STAGING_RELEASE",
@@ -751,7 +607,7 @@ test("owner approves a public executor and issues a short-lived protected action
   let issuedBody;
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=developer",
       origin: "https://broker.example.test",
     },
   };
@@ -912,7 +768,7 @@ test("existing Connect policies can edit or clear their pinned login locator", a
   let patchBody;
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=keys",
       origin: "https://broker.example.test",
     },
   };
@@ -960,6 +816,7 @@ test("existing Connect policies can edit or clear their pinned login locator", a
     renderer = create(React.createElement(App));
   });
   await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  await openKey(renderer, "EXISTING_LOGIN");
   const configure = renderer.root
     .findAllByType("button")
     .find((button) => button.children.includes("Configure login lookup"));
@@ -1029,7 +886,7 @@ test("policy form clears a hidden Connect login locator when changing providers"
   let savedPolicy;
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=keys",
       origin: "https://broker.example.test",
     },
   };
@@ -1082,16 +939,8 @@ test("policy form clears a hidden Connect login locator when changing providers"
   await act(async () => {
     renderer = create(React.createElement(App));
   });
-  const labelText = (node) =>
-    node.children
-      .map((child) =>
-        typeof child === "string"
-          ? child
-          : child?.children
-            ? labelText(child)
-            : "",
-      )
-      .join("");
+  await openExistingKeyForm(renderer);
+  const labelText = (node) => textOf(node).trim();
   const loginLookupLabel = renderer.root
     .findAllByType("label")
     .find((label) =>
@@ -1105,7 +954,7 @@ test("policy form clears a hidden Connect login locator when changing providers"
   });
   const connectionSelect = renderer.root
     .findAllByType("label")
-    .find((label) => labelText(label).startsWith("Vault connection"))
+    .find((label) => labelText(label).startsWith("Vault"))
     .findByType("select");
   await act(async () => {
     connectionSelect.props.onChange({ target: { value: "bws-policy" } });
@@ -1127,17 +976,11 @@ test("policy form clears a hidden Connect login locator when changing providers"
       .findAllByType("input")
       .find((input) => input.props.placeholder === "MY_SERVICE_KEY")
       .props.onChange({ target: { value: "BWS_ALIAS" } });
+    byId(renderer, "rule-domains").props.onChange({
+      target: { value: "api.github.com" },
+    });
   });
-  const policyForm = renderer.root
-    .findAllByType("form")
-    .find((form) =>
-      form
-        .findAllByType("button")
-        .some((button) => button.children.includes("+ Register Policy")),
-    );
-  await act(async () => {
-    await policyForm.props.onSubmit({ preventDefault() {} });
-  });
+  await submitRule(renderer);
   assert.equal(savedPolicy.connectionId, "bws-policy");
   assert.equal(Object.hasOwn(savedPolicy, "findSelector"), false);
 });
@@ -1164,7 +1007,7 @@ test("policy form clears the locator opt-in when a connection disappears", async
   ];
   globalThis.window = {
     location: {
-      search: "?view=dashboard&tab=policies",
+      search: "?view=dashboard&tab=keys",
       origin: "https://broker.example.test",
     },
   };
@@ -1208,16 +1051,8 @@ test("policy form clears the locator opt-in when a connection disappears", async
   await act(async () => {
     renderer = create(React.createElement(App));
   });
-  const labelText = (node) =>
-    node.children
-      .map((child) =>
-        typeof child === "string"
-          ? child
-          : child?.children
-            ? labelText(child)
-            : "",
-      )
-      .join("");
+  await openExistingKeyForm(renderer);
+  const labelText = (node) => textOf(node).trim();
   const loginLookupLabel = () =>
     renderer.root
       .findAllByType("label")
@@ -1230,12 +1065,15 @@ test("policy form clears the locator opt-in when a connection disappears", async
       .findByType("input")
       .props.onChange({ target: { checked: true } });
   });
+  await act(async () =>
+    renderer.root.findByProps({ "aria-label": "Close dialog" }).props.onClick(),
+  );
   const navButton = (name) =>
     renderer.root
-      .findAllByType("button")
-      .find((button) => button.children.includes(name));
+      .findAllByProps({ className: "nav-item" })
+      .find((item) => textOf(item) === name);
   await act(async () => {
-    navButton("Vault Connections").props.onClick();
+    navButton("Vaults").props.onClick();
   });
   await act(async () => {
     await renderer.root
@@ -1251,8 +1089,9 @@ test("policy form clears the locator opt-in when a connection disappears", async
       .props.onClick();
   });
   await act(async () => {
-    navButton("Secret Policies").props.onClick();
+    navButton("Keys").props.onClick();
   });
+  await openExistingKeyForm(renderer);
   assert.equal(loginLookupLabel(), undefined);
   await act(async () => {
     renderer.root
@@ -1263,22 +1102,16 @@ test("policy form clears the locator opt-in when a connection disappears", async
       .findAllByType("input")
       .find((input) => input.props.placeholder === "MY_SERVICE_KEY")
       .props.onChange({ target: { value: "AFTER_DISCONNECT" } });
+    byId(renderer, "rule-domains").props.onChange({
+      target: { value: "api.github.com" },
+    });
   });
-  const policyForm = renderer.root
-    .findAllByType("form")
-    .find((form) =>
-      form
-        .findAllByType("button")
-        .some((button) => button.children.includes("+ Register Policy")),
-    );
-  await act(async () => {
-    await policyForm.props.onSubmit({ preventDefault() {} });
-  });
+  await submitRule(renderer);
   assert.equal(savedPolicy.connectionId, "bws-policy");
   assert.equal(Object.hasOwn(savedPolicy, "findSelector"), false);
 });
 
-test("Secrets tab creates, updates and confirms exact-field deletion", async (t) => {
+test("Add key creates, updates and confirms exact-field deletion; agent requests are fulfilled", async (t) => {
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;
   const calls = [];
@@ -1304,8 +1137,6 @@ test("Secrets tab creates, updates and confirms exact-field deletion", async (t)
     requestId: "s".repeat(43),
     target: "Older pending request",
   };
-  let holdFind = false;
-  let finishFind;
   globalThis.window = {
     location: {
       search: "?view=dashboard&tab=secrets",
@@ -1464,25 +1295,7 @@ test("Secrets tab creates, updates and confirms exact-field deletion", async (t)
         replayed: true,
       });
     }
-    if (url === "/api/user/secrets/find") {
-      const body = JSON.parse(options.body);
-      if (holdFind)
-        return new Promise((resolve) => {
-          finishFind = () =>
-            resolve(
-              Response.json({
-                status: "available",
-                provider: "onepassword-connect",
-                reference: body.reference,
-              }),
-            );
-        });
-      return Response.json({
-        status: "available",
-        provider: "onepassword-connect",
-        reference: body.reference,
-      });
-    }
+    if (url === "/api/user/keys") return Response.json({ keys: [], ci: [] });
     throw new Error("Unexpected UI fixture request: " + url);
   };
 
@@ -1495,6 +1308,8 @@ test("Secrets tab creates, updates and confirms exact-field deletion", async (t)
   await act(async () => {
     renderer = create(React.createElement(App));
   });
+
+  await press(renderer, "Add key");
 
   const destination = renderer.root.findByProps({
     "aria-label": "Destination connection",
@@ -1581,53 +1396,7 @@ test("Secrets tab creates, updates and confirms exact-field deletion", async (t)
   assert.match(rendered, /created.*and verified/);
   assert.match(rendered, /0123456789abcdef0123456789#field-id/);
 
-  const findConnection = renderer.root.findByProps({
-    "aria-label": "Find connection",
-  });
-  const findForm = renderer.root.findByProps({
-    "aria-label": "Find secret by reference",
-  });
   const reference = "0123456789abcdef0123456789#field-id";
-  await act(async () => {
-    findConnection.props.onChange({
-      target: { value: "onepassword-create" },
-    });
-    renderer.root
-      .findByProps({ "aria-label": "Secret reference" })
-      .props.onChange({ target: { value: reference } });
-  });
-  await act(async () => {
-    await findForm.props.onSubmit({ preventDefault() {} });
-  });
-  assert.match(JSON.stringify(renderer.toJSON()), /Reference is available/);
-  assert.equal(
-    JSON.stringify(renderer.toJSON()).includes("synthetic-secret-value"),
-    false,
-  );
-
-  await act(async () => {
-    findConnection.props.onChange({ target: { value: "onepassword-create" } });
-    renderer.root
-      .findByProps({ "aria-label": "Secret reference" })
-      .props.onChange({
-        target: { value: "stale-reference" },
-      });
-  });
-  holdFind = true;
-  await act(async () => {
-    findForm.props.onSubmit({ preventDefault() {} });
-  });
-  await act(async () => {
-    findConnection.props.onChange({ target: { value: "bitwarden-read-only" } });
-  });
-  await act(async () => {
-    finishFind();
-    await new Promise((resolve) => setImmediate(resolve));
-  });
-  assert.doesNotMatch(
-    JSON.stringify(renderer.toJSON()),
-    /Reference is available/,
-  );
 
   const operationMode = renderer.root.findByProps({
     "aria-label": "Secret operation",
@@ -1878,4 +1647,164 @@ test("Secrets tab creates, updates and confirms exact-field deletion", async (t)
     JSON.stringify(renderer.toJSON()),
     /This request expired before it was fulfilled/,
   );
+});
+
+test("one list joins saved keys, their rules and CI, and changes access from there", async (t) => {
+  const posted = [];
+  const deleted = [];
+  let policies = [
+    {
+      alias: "DEPLOY",
+      description: "",
+      allowedDomains: ["api.example.com"],
+      allowedMethods: ["GET"],
+      pathPatterns: ["/v1/verify"],
+      injectionType: "header",
+      headerName: "x-api-key",
+      connectionId: "c1",
+      connectionRevision: 1,
+      secretId: "ref-deploy",
+    },
+  ];
+  const renderer = await dashboard(t, "keys", async (url, options = {}) => {
+    if (url === "/api/auth/me") return signedIn();
+    if (url === "/api/user/policies" && options.method === "POST") {
+      posted.push(JSON.parse(options.body));
+      return Response.json({ success: true });
+    }
+    if (url.startsWith("/api/user/policies?alias=")) {
+      deleted.push(url);
+      policies = [];
+      return Response.json({ success: true });
+    }
+    if (url === "/api/user/policies") return Response.json({ policies });
+    if (url === "/api/user/vault-connections")
+      return Response.json({
+        providerCapabilities: {},
+        connections: [
+          { id: "c1", alias: "work", provider: "bitwarden", revision: 2 },
+        ],
+      });
+    if (url === "/api/user/keys")
+      return Response.json({
+        keys: [
+          {
+            connectionId: "c1",
+            reference: "ref-deploy",
+            name: "DEPLOY_TOKEN",
+            savedAt: 1798700000,
+          },
+          {
+            connectionId: "c1",
+            reference: "ref-mail",
+            name: "MAIL_KEY",
+            savedAt: 1798700000,
+          },
+        ],
+        ci: [
+          {
+            alias: "DEPLOY",
+            workflow: "example/tools/.github/workflows/check.yml",
+            ref: "refs/heads/main",
+            proxy: true,
+            release: false,
+          },
+        ],
+      });
+    throw new Error("Unexpected UI fixture request: " + url);
+  });
+  const card = (name) =>
+    textOf(
+      renderer.root
+        .findAllByProps({ className: "key-card" })
+        .find((item) => textOf(item).includes(name)),
+    );
+  assert.match(card("MAIL_KEY"), /No access.*No agent can use this key yet/);
+  // The vault's credentials were replaced after this rule was saved.
+  assert.match(card("DEPLOY_TOKEN"), /Paused.*Agents call it DEPLOY .*CI too/);
+
+  await press(renderer, "Table");
+  const table = textOf(renderer.root.findByType("table"));
+  assert.ok(table.includes("/v1/verify"));
+  assert.ok(table.includes("Not set up"));
+  await press(renderer, "List");
+
+  await openKey(renderer, "DEPLOY_TOKEN");
+  assert.ok(
+    textOf(renderer.root).includes("example/tools · check.yml · main branch"),
+  );
+  await press(renderer, "Turn back on");
+  assert.equal(posted.length, 0, "turning a rule back on asks first");
+  await press(renderer, "Turn on");
+  assert.equal(Object.hasOwn(posted[0], "connectionRevision"), false);
+  assert.equal(posted[0].headerName, "x-api-key");
+  assert.deepEqual(posted[0].pathPatterns, ["/v1/verify"]);
+
+  await press(renderer, "Remove access");
+  assert.equal(deleted.length, 0, "removing access asks first");
+  await press(renderer, "Remove");
+  assert.deepEqual(deleted, ["/api/user/policies?alias=DEPLOY"]);
+  assert.ok(
+    textOf(renderer.root).includes("No agent or CI job can use this key yet"),
+  );
+});
+
+test("allowing access starts from the key's name and needs a path for anything but GET", async (t) => {
+  const posted = [];
+  const renderer = await dashboard(t, "keys", async (url, options = {}) => {
+    if (url === "/api/auth/me") return signedIn();
+    if (url === "/api/user/policies" && options.method === "POST") {
+      posted.push(JSON.parse(options.body));
+      return posted.length === 1
+        ? Response.json({ error: "invalid_policy_domain" }, { status: 400 })
+        : Response.json({ success: true });
+    }
+    if (url === "/api/user/policies") return Response.json({ policies: [] });
+    if (url === "/api/user/vault-connections")
+      return Response.json({
+        providerCapabilities: {},
+        connections: [
+          { id: "c1", alias: "work", provider: "bitwarden", revision: 1 },
+        ],
+      });
+    if (url === "/api/user/keys")
+      return Response.json({
+        keys: [
+          {
+            connectionId: "c1",
+            reference: "ref-mail",
+            name: "Mail key",
+            savedAt: 1798700000,
+          },
+        ],
+        ci: [],
+      });
+    throw new Error("Unexpected UI fixture request: " + url);
+  });
+  await openKey(renderer, "Mail key");
+  await press(renderer, "Allow access");
+  assert.equal(byId(renderer, "rule-name").props.value, "MAIL_KEY");
+  await type(byId(renderer, "rule-domains"), "api.example.com");
+  await press(renderer, "POST");
+  await submitRule(renderer);
+  assert.ok(textOf(ruleForm(renderer)).includes("Add an allowed path"));
+  assert.equal(posted.length, 0);
+  const paths = renderer.root.findByProps({ "aria-label": "Allowed paths" });
+  await type(paths, "v1/send");
+  await submitRule(renderer);
+  assert.ok(textOf(ruleForm(renderer)).includes("Start each path with /"));
+  await type(paths, "/v1/send\n!/v1/send/all\n");
+  await submitRule(renderer);
+  assert.ok(textOf(ruleForm(renderer)).includes("That website is not allowed"));
+  await submitRule(renderer);
+  assert.deepEqual(posted[1], {
+    alias: "MAIL_KEY",
+    description: "",
+    allowedDomains: ["api.example.com"],
+    allowedMethods: ["GET", "POST"],
+    pathPatterns: ["/v1/send", "!/v1/send/all"],
+    injectionType: "bearer",
+    secretId: "ref-mail",
+    connectionId: "c1",
+  });
 });

@@ -14,14 +14,14 @@ export function AuditTab({ c }: { c: AppController }) {
   return (
     <>
       <PageHeader
-        title="Audit Trail"
-        description="Recent completed requests. Credentials, bodies and query values are excluded."
+        title="Activity"
+        description="Recent requests made with your keys. Values, bodies and query text are never recorded."
       />
-      <section className="card" aria-label="Broker audit trail">
+      <section className="card" aria-label="Activity">
         {auditLogs.length === 0 ? (
           <p className="empty-state">
-            <strong>No audit records are available.</strong>
-            Requests appear here after an agent uses an alias.
+            <strong>Nothing yet.</strong>
+            Requests appear here after an agent or CI job uses a key.
           </p>
         ) : (
           <div className="table-wrap">
@@ -29,8 +29,8 @@ export function AuditTab({ c }: { c: AppController }) {
               <thead>
                 <tr>
                   <th>Time</th>
-                  <th>Alias</th>
-                  <th>Domain</th>
+                  <th>Name used</th>
+                  <th>Website</th>
                   <th>Method</th>
                   <th>Status</th>
                 </tr>

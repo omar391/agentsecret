@@ -15,17 +15,15 @@ export function PrivateInputRequests({ c }: { c: AppController }) {
   } = c;
   return (
     <section
-      className="card-flat"
+      className="card-flat stack-sm"
       aria-labelledby="private-input-requests-heading"
-      style={{ marginTop: "20px" }}
     >
       <h3 className="h3" id="private-input-requests-heading">
-        Agent save requests
+        Waiting for you
       </h3>
       <p className="subtle">
-        Enter requested values here in your authenticated dashboard. Values are
-        sent directly to the selected connection and are never returned to the
-        requesting agent.
+        An agent asks you to enter a value. It goes straight to your vault and
+        the agent never sees it.
       </p>
       {privateInputRequests.length === 0 ? (
         <p className="muted">No pending requests.</p>
@@ -47,7 +45,7 @@ export function PrivateInputRequests({ c }: { c: AppController }) {
                 }}
               >
                 <p style={{ fontSize: "13px" }}>
-                  <strong>{request.intent}</strong> for alias{" "}
+                  <strong>{request.intent}</strong> for{" "}
                   <strong>{request.alias}</strong> in{" "}
                   {connection?.alias ?? "the selected connection"}
                   {request.intent !== "create" ? (

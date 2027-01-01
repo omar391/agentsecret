@@ -1,8 +1,10 @@
 import type { AppController } from "../../app/useAppController";
-import { PROVIDER_MODE_LABELS, ReleaseProviderMode } from "../../app/types";
-import { useState } from "react";
+import { PROVIDER_LABELS } from "../../app/types";
+import { useEffect, useState } from "react";
 import { CheckCircle } from "lucide-react";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { buildKeyRows } from "../keys/model";
+import { Modal } from "../../ui/Modal";
 import { PageHeader } from "../PageHeader";
 
 export function VaultsTab({ c }: { c: AppController }) {
@@ -15,10 +17,12 @@ export function VaultsTab({ c }: { c: AppController }) {
     connectionAlias,
     handleSaveVault,
     opToken,
-    providerModes,
+    policies,
+    refreshKeys,
     refreshPolicies,
     refreshVaultConnections,
     replaceConnectionId,
+    savedKeys,
     serviceAccountVaultId,
     setBwsToken,
     setCompanionProfileId,
@@ -29,6 +33,7 @@ export function VaultsTab({ c }: { c: AppController }) {
     setOpToken,
     setReplaceConnectionId,
     setServiceAccountVaultId,
+    setVaultSaveStatus,
     setVaultProvider,
     vaultConnections,
     vaultConnectionsLoaded,
@@ -48,226 +53,193 @@ export function VaultsTab({ c }: { c: AppController }) {
       if (!res.ok) throw new Error();
       await refreshVaultConnections();
       await refreshPolicies();
+      await refreshKeys();
     } catch {
-      setDashboardNotice(
-        "Connection could not be disconnected. Rebind affected policies to continue.",
-      );
+      setDashboardNotice("The vault could not be disconnected. Try again.");
     }
   };
+  const [adding, setAdding] = useState(false);
+  const open = adding || Boolean(replaceConnectionId);
+  const close = () => {
+    setAdding(false);
+    clearVaultCredentialDraft();
+    setVaultSaveStatus(null);
+  };
+  useEffect(() => {
+    if (vaultSaveStatus === "success") setAdding(false);
+  }, [vaultSaveStatus]);
+  const keyCount = (id: string) =>
+    buildKeyRows(savedKeys, policies, vaultConnections).filter(
+      (row) => row.connectionId === id,
+    ).length;
   return (
     <>
       <PageHeader
-        title="Vault Connections"
-        description="Connect the vaults AgentSecret may read from. Credentials are encrypted before they are stored."
-      />
-      <div className="card">
-        <div style={{ marginBottom: "18px" }}>
-          <h2 className="card-title">
-            {replaceConnectionId
-              ? "Replace connection credentials"
-              : "Add a vault connection"}
-          </h2>
-          <p className="card-desc">
-            Cloud tokens entered here travel over HTTPS to the trusted broker,
-            which encrypts them with a separate AES-GCM key before storing them
-            in the tenant authority. Service-account tokens and password-manager
-            profiles stay in the local Keychain; this page receives only safe
-            identifiers.
-          </p>
-        </div>
-
-        <section className="card-flat" aria-label="Provider availability">
-          <h4 className="h3">Provider availability</h4>
-          <ul
-            style={{
-              margin: 0,
-              paddingLeft: "18px",
-              display: "grid",
-              gap: "6px",
-              fontSize: "12px",
-              color: "#475569",
+        title="Vaults"
+        description="Where your keys are stored. A key is read only when a rule allows a request."
+        actions={
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              clearVaultCredentialDraft();
+              setVaultSaveStatus(null);
+              setAdding(true);
             }}
           >
-            {(Object.keys(PROVIDER_MODE_LABELS) as ReleaseProviderMode[]).map(
-              (mode) => {
-                const capability = providerModes[mode];
-                const availability = !capability
-                  ? "Capability status unavailable"
-                  : capability.status === "requires-companion"
-                    ? "Companion required"
-                    : capability.status === "unsupported"
-                      ? "Unavailable"
-                      : `${capability.read ? "Read available" : "Read unavailable"} · ${capability.create || capability.update ? "save available" : "save unavailable"}`;
-                return (
-                  <li key={mode}>
-                    <strong>{PROVIDER_MODE_LABELS[mode]}:</strong>{" "}
-                    <span aria-label={availability}>{availability}</span>
-                    {capability?.reason ? (
-                      <span> {capability.reason}</span>
-                    ) : null}
-                  </li>
-                );
-              },
-            )}
-          </ul>
-        </section>
-
-        <form className="stack" onSubmit={handleSaveVault}>
-          <label className="field">
-            Connection name
-            <input
-              className="input"
-              value={connectionAlias}
-              onChange={(e) => setConnectionAlias(e.target.value)}
-              maxLength={64}
-              required
-              autoComplete="off"
-              placeholder="work"
-            />
-          </label>
-          <div>
+            Add vault
+          </button>
+        }
+      />
+      {vaultSaveStatus === "success" && (
+        <p className="notice notice-success" role="status">
+          <CheckCircle size={15} /> Vault connected. Its credentials are stored
+          encrypted.
+        </p>
+      )}
+      {open && (
+        <Modal
+          title={replaceConnectionId ? "Replace credentials" : "Add vault"}
+          description="Tokens are encrypted before they are stored. Service-account tokens and password-manager profiles stay on your computer."
+          onClose={close}
+        >
+          <form className="stack" onSubmit={handleSaveVault}>
             <label className="field">
-              Select Password Manager / Secrets Engine
-            </label>
-            <select
-              className="select"
-              value={vaultProvider}
-              onChange={(e) => setVaultProvider(e.target.value as any)}
-            >
-              <option value="bitwarden_secrets">
-                Bitwarden Secrets Manager (BWS - Machine Token)
-              </option>
-              <option value="bitwarden_password">
-                Bitwarden Password Manager (local companion)
-              </option>
-              <option value="onepassword_service_account">
-                1Password service account (local companion)
-              </option>
-              <option value="lastpass">LastPass (local companion)</option>
-              {replaceConnectionId && vaultProvider === "onepassword" && (
-                <option value="onepassword">
-                  1Password Connect (existing connection)
-                </option>
-              )}
-            </select>
-          </div>
-
-          {/* Bitwarden Secrets Manager */}
-          {vaultProvider === "bitwarden_secrets" && (
-            <div className="card-flat">
-              <div className="label">
-                Bitwarden Secrets Manager Configuration
-              </div>
-              <label className="field">
-                BWS Access Token (format:
-                0.&lt;clientId&gt;.&lt;clientSecret&gt;:&lt;seedBase64&gt;)
-              </label>
-              <input
-                className="input input-mono"
-                type="password"
-                value={bwsToken}
-                onChange={(e) => setBwsToken(e.target.value)}
-                placeholder="0.2a8f...:base64seed=="
-              />
-              <p>
-                The machine account needs no project. New keys go to its only
-                project, otherwise to one named agentsecret, which AgentSecret
-                creates when needed.
-              </p>
-            </div>
-          )}
-
-          {vaultSaveStatus === "error" && (
-            <p className="notice notice-error" role="alert">
-              Vault connection was not saved. Check the access token, that the
-              provider is reachable, and the server keyring.
-            </p>
-          )}
-          {["bitwarden_password", "lastpass"].includes(vaultProvider) && (
-            <div className="card-flat">
-              <div className="label">Local companion profile</div>
-              <label className="field">Profile ID</label>
-              <input
-                className="input input-mono"
-                type="text"
-                value={companionProfileId}
-                onChange={(e) => setCompanionProfileId(e.target.value)}
-                placeholder="bitwarden-work or lastpass-test"
-              />
-            </div>
-          )}
-
-          {vaultProvider === "onepassword_service_account" && (
-            <label className="field">
-              1Password vault ID
+              Name
               <input
                 className="input"
-                value={serviceAccountVaultId}
-                onChange={(e) => setServiceAccountVaultId(e.target.value)}
+                value={connectionAlias}
+                onChange={(e) => setConnectionAlias(e.target.value)}
+                maxLength={64}
                 required
                 autoComplete="off"
+                placeholder="work"
               />
             </label>
-          )}
-          {vaultProvider === "onepassword" && replaceConnectionId && (
-            <>
-              <label className="field">
-                1Password Connect access token
-                <input
-                  className="input"
-                  type="password"
-                  value={opToken}
-                  onChange={(e) => setOpToken(e.target.value)}
-                  required
-                />
-              </label>
-              <label className="field">
-                Connect server HTTPS URL
-                <input
-                  className="input"
-                  type="url"
-                  value={connectUrl}
-                  onChange={(e) => setConnectUrl(e.target.value)}
-                  required
-                />
-              </label>
-              <label className="field">
-                Vault ID
-                <input
-                  className="input"
-                  value={connectVault}
-                  onChange={(e) => setConnectVault(e.target.value)}
-                  required
-                />
-              </label>
-            </>
-          )}
-          <button
-            type="submit"
-            style={{ alignSelf: "flex-start" }}
-            className="btn btn-primary"
-          >
-            {replaceConnectionId
-              ? "Replace Connection Credentials"
-              : "Encrypt & Create Vault Connection"}
-          </button>
-        </form>
+            <label className="field">
+              Type
+              <select
+                className="select"
+                aria-label="Vault type"
+                value={vaultProvider}
+                onChange={(e) => setVaultProvider(e.target.value as any)}
+              >
+                <option value="bitwarden_secrets">
+                  Bitwarden Secrets Manager
+                </option>
+                <option value="bitwarden_password">
+                  Bitwarden Password Manager (needs the companion on your
+                  computer)
+                </option>
+                <option value="onepassword_service_account">
+                  1Password service account (needs the companion on your
+                  computer)
+                </option>
+                <option value="lastpass">
+                  LastPass (needs the companion on your computer)
+                </option>
+                {replaceConnectionId && vaultProvider === "onepassword" && (
+                  <option value="onepassword">
+                    1Password Connect (existing connection)
+                  </option>
+                )}
+              </select>
+            </label>
 
-        {vaultSaveStatus === "success" && (
-          <div className="notice notice-success" style={{ marginTop: 16 }}>
-            <CheckCircle size={15} /> Vault connection encrypted with the
-            separate server keyring and saved.
-          </div>
-        )}
-      </div>
+            {/* Bitwarden Secrets Manager */}
+            {vaultProvider === "bitwarden_secrets" && (
+              <div className="stack-sm">
+                <label className="field">
+                  Machine account access token
+                  <input
+                    className="input input-mono"
+                    type="password"
+                    autoComplete="off"
+                    value={bwsToken}
+                    onChange={(e) => setBwsToken(e.target.value)}
+                  />
+                </label>
+                <p className="subtle">
+                  The machine account needs no project. New keys go to its only
+                  project, otherwise to one named agentsecret, which AgentSecret
+                  creates when needed.
+                </p>
+              </div>
+            )}
+
+            {vaultSaveStatus === "error" && (
+              <p className="notice notice-error" role="alert">
+                Vault connection was not saved. Check the access token, that the
+                provider is reachable, and the server keyring.
+              </p>
+            )}
+            {["bitwarden_password", "lastpass"].includes(vaultProvider) && (
+              <div className="card-flat">
+                <div className="label">Local companion profile</div>
+                <label className="field">Profile ID</label>
+                <input
+                  className="input input-mono"
+                  type="text"
+                  value={companionProfileId}
+                  onChange={(e) => setCompanionProfileId(e.target.value)}
+                  placeholder="bitwarden-work or lastpass-test"
+                />
+              </div>
+            )}
+
+            {vaultProvider === "onepassword_service_account" && (
+              <label className="field">
+                1Password vault ID
+                <input
+                  className="input"
+                  value={serviceAccountVaultId}
+                  onChange={(e) => setServiceAccountVaultId(e.target.value)}
+                  required
+                  autoComplete="off"
+                />
+              </label>
+            )}
+            {vaultProvider === "onepassword" && replaceConnectionId && (
+              <>
+                <label className="field">
+                  1Password Connect access token
+                  <input
+                    className="input"
+                    type="password"
+                    value={opToken}
+                    onChange={(e) => setOpToken(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="field">
+                  Connect server HTTPS URL
+                  <input
+                    className="input"
+                    type="url"
+                    value={connectUrl}
+                    onChange={(e) => setConnectUrl(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="field">
+                  Vault ID
+                  <input
+                    className="input"
+                    value={connectVault}
+                    onChange={(e) => setConnectVault(e.target.value)}
+                    required
+                  />
+                </label>
+              </>
+            )}
+            <button type="submit" className="btn btn-primary btn-block">
+              {replaceConnectionId ? "Replace credentials" : "Connect vault"}
+            </button>
+          </form>
+        </Modal>
+      )}
+
       <section className="card stack" aria-label="Connected vaults">
-        <div>
-          <h2 className="card-title">Connected vaults</h2>
-          <p className="card-desc">
-            Each connection keeps a revision. Policies are bound to the revision
-            they were saved against.
-          </p>
-        </div>
         {!vaultConnectionsLoaded ? (
           <div className="stack-sm" aria-busy="true">
             <span className="sr-only">Loading vault connections…</span>
@@ -276,23 +248,17 @@ export function VaultsTab({ c }: { c: AppController }) {
           </div>
         ) : vaultConnections.length === 0 ? (
           <p className="empty-state">
-            <strong>No vault connections yet.</strong>
-            Add one above to start binding secret aliases.
+            <strong>No vaults yet.</strong>
+            Add one to start saving keys.
           </p>
         ) : (
           <ul className="list">
             {vaultConnections.map((connection) => (
               <li key={connection.id} className="list-item">
                 <div className="stack-sm" style={{ gap: 4, minWidth: 0 }}>
-                  <span className="row" style={{ gap: 8 }}>
-                    <strong className="break">{connection.alias}</strong>
-                    <span className="badge">{connection.provider}</span>
-                    <span className="badge">rev {connection.revision}</span>
-                  </span>
+                  <strong className="break">{connection.alias}</strong>
                   <span className="subtle">
-                    {connection.capabilities
-                      ? `${connection.capabilities.read ? "read" : "no read"}; ${connection.capabilities.create || connection.capabilities.update ? "write available" : "save unavailable"}`
-                      : "capabilities unavailable"}
+                    {`${PROVIDER_LABELS[connection.provider] ?? connection.provider} · ${keyCount(connection.id)} ${keyCount(connection.id) === 1 ? "key" : "keys"}`}
                   </span>
                 </div>
                 <div className="row" style={{ gap: 8 }}>
@@ -336,15 +302,15 @@ export function VaultsTab({ c }: { c: AppController }) {
             ))}
           </ul>
         )}
-        <p className="notice notice-info" role="status">
-          Replacing or disconnecting a connection disables policies bound to its
-          prior revision until they are saved again.
+        <p className="subtle">
+          Replacing or disconnecting a vault pauses the access rules that use it
+          until you turn them back on.
         </p>
       </section>
       {pendingDisconnect && (
         <ConfirmDialog
           title={"Disconnect " + pendingDisconnect.alias + "?"}
-          body="Policies bound to this connection stop working until they are rebound. The stored provider credentials are deleted from the broker."
+          body="Access rules that use this vault stop working. The stored credentials are deleted from AgentSecret; your keys stay in the vault."
           confirmLabel="Disconnect vault"
           onCancel={() => setPendingDisconnect(null)}
           onConfirm={() => disconnect(pendingDisconnect.id)}

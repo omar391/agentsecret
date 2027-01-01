@@ -1,4 +1,5 @@
 import type { AppController } from "../../app/useAppController";
+import { PROVIDER_LABELS } from "../../app/types";
 
 export function SaveSecretForm({ c }: { c: AppController }) {
   const {
@@ -28,51 +29,52 @@ export function SaveSecretForm({ c }: { c: AppController }) {
     setSavedReference,
     vaultConnections,
   } = c;
+  // Only 1Password Connect can change or delete a key from here.
+  const canEdit = vaultConnections.some(
+    (connection) => connection.provider === "onepassword-connect",
+  );
   return (
     <form
       aria-label="Save secret"
       onSubmit={handleSaveSecret}
-      style={{
-        display: "grid",
-        gap: "16px",
-        maxWidth: "560px",
-        marginTop: "20px",
-      }}
+      className="stack"
     >
+      {canEdit && (
+        <label className="field">
+          Operation
+          <select
+            className="select"
+            aria-label="Secret operation"
+            value={saveMode}
+            disabled={
+              saveStatus === "saving" ||
+              saveStatus === "unknown" ||
+              compareStatus === "checking" ||
+              ensureStatus === "checking" ||
+              ensureStatus === "unknown"
+            }
+            onChange={(e) => {
+              const mode = e.target.value as "create" | "update" | "delete";
+              compareRequestVersion.current++;
+              setCompareStatus("idle");
+              setEnsureStatus("idle");
+              setSaveMode(mode);
+              setSaveOperationId("");
+              setSavedReference("");
+              setDeleteConfirmed(false);
+              if (mode === "delete") setSaveValue("");
+              setSaveStatus("idle");
+            }}
+            style={{ width: "100%" }}
+          >
+            <option value="create">Create a new secret</option>
+            <option value="update">Update an exact field</option>
+            <option value="delete">Delete an exact field</option>
+          </select>
+        </label>
+      )}
       <label className="field">
-        Operation
-        <select
-          className="select"
-          aria-label="Secret operation"
-          value={saveMode}
-          disabled={
-            saveStatus === "saving" ||
-            saveStatus === "unknown" ||
-            compareStatus === "checking" ||
-            ensureStatus === "checking" ||
-            ensureStatus === "unknown"
-          }
-          onChange={(e) => {
-            const mode = e.target.value as "create" | "update" | "delete";
-            compareRequestVersion.current++;
-            setCompareStatus("idle");
-            setEnsureStatus("idle");
-            setSaveMode(mode);
-            setSaveOperationId("");
-            setSavedReference("");
-            setDeleteConfirmed(false);
-            if (mode === "delete") setSaveValue("");
-            setSaveStatus("idle");
-          }}
-          style={{ width: "100%" }}
-        >
-          <option value="create">Create a new secret</option>
-          <option value="update">Update an exact field</option>
-          <option value="delete">Delete an exact field</option>
-        </select>
-      </label>
-      <label className="field">
-        Destination connection
+        Vault
         <select
           className="select"
           aria-label="Destination connection"
@@ -97,7 +99,7 @@ export function SaveSecretForm({ c }: { c: AppController }) {
           }}
           style={{ width: "100%" }}
         >
-          <option value="">Choose a connection</option>
+          <option value="">Choose a vault</option>
           {vaultConnections.map((connection) => {
             const canCreate =
               (connection.provider === "onepassword-connect" ||
@@ -114,17 +116,14 @@ export function SaveSecretForm({ c }: { c: AppController }) {
                 value={connection.id}
                 disabled={!canCreate}
               >
-                {connection.alias} — {connection.provider} —{" "}
-                {canCreate
-                  ? `${saveMode} available`
-                  : `${saveMode} unavailable`}
+                {`${connection.alias} (${PROVIDER_LABELS[connection.provider] ?? connection.provider})${canCreate ? "" : " · cannot do this here"}`}
               </option>
             );
           })}
         </select>
       </label>
 
-      {saveConnectionId && (
+      {canEdit && saveConnectionId && (
         <p className="subtle">
           Destination vault is the vault configured for this connection. Create
           and update write one item/field; delete removes only the exact field
@@ -169,7 +168,7 @@ export function SaveSecretForm({ c }: { c: AppController }) {
         </label>
       ) : (
         <label className="field">
-          Item title
+          Key name
           <input
             className="input"
             aria-label="Secret title"
@@ -335,17 +334,7 @@ export function SaveSecretForm({ c }: { c: AppController }) {
           (saveMode !== "delete" && !saveValue) ||
           (saveMode === "delete" && !deleteConfirmed)
         }
-        className="btn-tactile"
-        style={{
-          justifySelf: "start",
-          background: "#0f172a",
-          color: "#ffffff",
-          border: "none",
-          borderRadius: "6px",
-          padding: "10px 18px",
-          fontWeight: 600,
-          cursor: saveStatus === "saving" ? "wait" : "pointer",
-        }}
+        className="btn btn-primary btn-block"
       >
         {saveStatus === "saving"
           ? "Saving…"
@@ -355,7 +344,7 @@ export function SaveSecretForm({ c }: { c: AppController }) {
               ? "Delete field"
               : saveMode === "update"
                 ? "Update field"
-                : "Create secret"}
+                : "Save key"}
       </button>
     </form>
   );

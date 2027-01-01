@@ -111,6 +111,22 @@ type SecretSaveRecord = {
   /** Set when a `secrets:configure` CLI login reserved this write for a new alias. */
   configureGrantId?: string;
 };
+/** One key this account wrote to a connected vault. Never carries a value. */
+type SavedKey = {
+  connectionId: string;
+  reference: string;
+  /** The title given at creation; absent when only a later update was recorded. */
+  name?: string;
+  savedAt: number;
+};
+/** Which CI job a trust rule lets use an alias. */
+type CiRule = {
+  alias: string;
+  workflow: string;
+  ref: string;
+  proxy: boolean;
+  release: boolean;
+};
 /** A pending new-value alias creation by a configure CLI login. */
 type ConfigurePending = {
   operationId: string;
@@ -418,6 +434,7 @@ const AUTHORITY_OPERATIONS = [
   "account",
   "reserve_secret_save",
   "complete_secret_save",
+  "saved_keys",
   "audit",
   "record_audit",
   "execute",
@@ -634,6 +651,88 @@ export class AuthorityKernel {
       );
     else this.remove(this.privateInputDashboardKey(request));
     return request;
+  }
+  /**
+   * The owner's view of keys written through this account, rebuilt from the save records that
+   * every dashboard, agent and configure-login write already keeps. Names and references only:
+   * no record holds a value, and nothing is read from the provider.
+   */
+  private savedKeys(): SavedKey[] {
+    const connected = new Set(
+      (this.get<VaultConnection[]>("vault:connections") || []).map(
+        (connection) => connection.id,
+      ),
+    );
+    const records = this.storage
+      .exec<{ value: string }>(
+        "SELECT value FROM records WHERE key LIKE 'secret-save:%'",
+      )
+      .toArray()
+      .map((row) => JSON.parse(row.value) as SecretSaveRecord)
+      .filter((record) => record.status === "saved" && record.reference)
+      // A delete that shares its second with the write it removes must still win.
+      .sort(
+        (a, b) =>
+          a.expiresAt - b.expiresAt ||
+          Number(a.intent === "delete") - Number(b.intent === "delete"),
+      );
+    const keys = new Map<string, SavedKey>();
+    for (const record of records) {
+      if (!connected.has(record.connectionId)) continue;
+      const id = JSON.stringify([record.connectionId, record.reference]);
+      if (record.intent === "delete") {
+        keys.delete(id);
+        continue;
+      }
+      const name = record.intent === "create" ? record.target : undefined;
+      const existing = keys.get(id);
+      if (existing && !name) continue;
+      keys.set(id, {
+        connectionId: record.connectionId,
+        reference: record.reference!,
+        ...(name ? { name } : {}),
+        // The record's expiry is the in-progress lease, set 120 seconds after the write began.
+        savedAt: record.expiresAt - 120,
+      });
+    }
+    return [...keys.values()];
+  }
+  /** This account's CI trust rules, per alias, without issuer ids or digests. */
+  private ciRules(): CiRule[] {
+    const tenant = this.instanceName || "default";
+    let rules: unknown;
+    try {
+      rules = JSON.parse(this.env.WORKLOAD_TRUST || "[]");
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(rules)) return [];
+    return (rules as Array<Record<string, unknown>>).flatMap((rule) => {
+      let ruleTenant: string;
+      try {
+        ruleTenant = tenantId(rule?.tenant);
+      } catch {
+        return [];
+      }
+      if (
+        ruleTenant !== tenant ||
+        !Array.isArray(rule.aliases) ||
+        !Array.isArray(rule.scopes)
+      )
+        return [];
+      const source = [rule.jobWorkflowRef, rule.subject].find(
+        (value): value is string => typeof value === "string",
+      );
+      return rule.aliases
+        .filter((alias): alias is string => typeof alias === "string")
+        .map((alias) => ({
+          alias: alias.toUpperCase(),
+          workflow: source?.split("@")[0] ?? "a trusted CI job",
+          ref: typeof rule.ref === "string" ? rule.ref : "",
+          proxy: (rule.scopes as unknown[]).includes("secrets:proxy"),
+          release: (rule.scopes as unknown[]).includes("secrets:release"),
+        }));
+    });
   }
   private releaseSecretSaveLock(connectionId: string, operationId: string) {
     const lockKey = "secret-save-active:" + connectionId;
@@ -3606,6 +3705,12 @@ export class AuthorityKernel {
           ...(resultStatus ? { resultStatus } : {}),
         };
       }
+      case "saved_keys":
+        this.control(p);
+        return {
+          keys: this.savedKeys(),
+          ci: this.ciRules(),
+        };
       case "audit":
         this.control(p);
         return this.storage

@@ -165,7 +165,7 @@ async function broker(t) {
   assert.equal(saved.status, 200, JSON.stringify(saved.data));
   const links = async () =>
     (await dashboard("/api/user/vault-connections")).data.connections.length;
-  return { dashboard, login, links };
+  return { dashboard, login, links, env, request, cookie: owner };
 }
 
 /** A Bitwarden with no project, so that preparing a connection would create one. */
@@ -223,4 +223,64 @@ test("a rejected token leaves no link; a good one creates the project", async (t
   assert.equal((await save()).status, 200);
   assert.equal(await f.links(), 1);
   assert.deepEqual(bws.names(), ["agentsecret"]);
+});
+
+test("the owner lists saved keys by name, and CI rules only for this account", async (t) => {
+  const f = await broker(t);
+  bitwarden(t);
+  const linked = await f.dashboard("/api/user/vault-connections", {
+    alias: "sm",
+    config: { type: "bitwarden", accessToken: ACCESS_TOKEN },
+  });
+  const connectionId = linked.data.connection.id;
+  const value = "synthetic-listed-value-4411";
+  const saved = await f.dashboard("/api/user/secrets/save", {
+    connectionId,
+    operationId: "save_" + "a".repeat(32),
+    title: "DEPLOY_TOKEN",
+    value,
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const rule = (tenant, aliases) => ({
+    tenant,
+    aliases,
+    scopes: ["secrets:proxy"],
+    ref: "refs/heads/main",
+    repositoryId: "100000001",
+    jobWorkflowRef:
+      "example/tools/.github/workflows/check.yml@" + "b".repeat(40),
+  });
+  f.env.WORKLOAD_TRUST = JSON.stringify([
+    rule("default", ["DEPLOY_TOKEN"]),
+    rule("acc_someone_else_000000000000", ["NOT_MINE"]),
+  ]);
+
+  const listed = await f.dashboard("/api/user/keys");
+  assert.equal(listed.status, 200, JSON.stringify(listed.data));
+  const [key, ...rest] = listed.data.keys;
+  assert.equal(rest.length, 0);
+  assert.equal(key.name, "DEPLOY_TOKEN");
+  assert.equal(key.connectionId, connectionId);
+  assert.equal(key.reference, saved.data.reference);
+  assert.ok(Math.abs(key.savedAt - Math.floor(Date.now() / 1000)) <= 5);
+  assert.deepEqual(listed.data.ci, [
+    {
+      alias: "DEPLOY_TOKEN",
+      workflow: "example/tools/.github/workflows/check.yml",
+      ref: "refs/heads/main",
+      proxy: true,
+      release: false,
+    },
+  ]);
+  const text = JSON.stringify(listed.data);
+  assert.ok(!text.includes(value));
+  assert.ok(!text.includes(ACCESS_TOKEN));
+  assert.equal((await f.request("/api/user/keys")).status, 401);
+
+  // A disconnected vault's keys are no longer listed.
+  await f.request("/api/user/vault-connections?id=" + connectionId, {
+    method: "DELETE",
+    headers: { Cookie: f.cookie, Origin: origin },
+  });
+  assert.deepEqual((await f.dashboard("/api/user/keys")).data.keys, []);
 });

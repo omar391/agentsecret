@@ -3,6 +3,10 @@ import {
   ViewMode,
   DashboardTab,
   DASHBOARD_TABS,
+  LEGACY_TABS,
+  Rule,
+  SavedKey,
+  CiRule,
   UserSession,
   VaultConnection,
   ProviderMode,
@@ -12,20 +16,18 @@ import {
 
 export function useAppController() {
   const [view, setView] = useState<ViewMode>("landing");
-  const [activeTab, setActiveTab] = useState<DashboardTab>("overview");
+  const [activeTab, setActiveTab] = useState<DashboardTab>("keys");
   const [user, setUser] = useState<UserSession | null>(null);
   const [isLoadingUser, setIsLoadingUser] = useState(true);
   // Empty states wait for the first load after sign-in instead of flashing "none yet".
   const [policiesLoaded, setPoliciesLoaded] = useState(false);
   const [vaultConnectionsLoaded, setVaultConnectionsLoaded] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   // Onboarding is the customer's own display name; it never asks for an email confirmation.
   const [onboardingName, setOnboardingName] = useState("");
   const [onboardingStatus, setOnboardingStatus] = useState<
     "idle" | "saving" | "saved" | "error"
   >("idle");
-  const [copiedKey, setCopiedKey] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
 
   // Vault configuration state
@@ -94,25 +96,8 @@ export function useAppController() {
   const [privateInputFeedback, setPrivateInputFeedback] = useState<
     Record<string, string>
   >({});
-  const [findConnectionId, setFindConnectionId] = useState("");
-  const [findReference, setFindReference] = useState("");
-  const [findStatus, setFindStatus] = useState<
-    "idle" | "searching" | "found" | "error"
-  >("idle");
-  const [findResult, setFindResult] = useState<{
-    provider: string;
-    reference: string;
-  } | null>(null);
-  const findRequestVersion = useRef(0);
-
   useEffect(() => {
-    findRequestVersion.current++;
-    setFindStatus("idle");
-    setFindResult(null);
-  }, [user?.id]);
-
-  useEffect(() => {
-    if (!user || view !== "dashboard" || activeTab !== "secrets") {
+    if (!user || view !== "dashboard" || activeTab !== "keys") {
       setPrivateInputRequests([]);
       setPrivateInputNextCursor(null);
       privateInputPaginationStarted.current = false;
@@ -204,11 +189,12 @@ export function useAppController() {
 
   // Policies state
   const [newAlias, setNewAlias] = useState("");
-  const [newDomains, setNewDomains] = useState("api.github.com");
-  const [newMethods, setNewMethods] = useState("GET, POST");
-  const [newInjectionType, setNewInjectionType] = useState<
-    "bearer" | "body_placeholder"
-  >("bearer");
+  const [newDomains, setNewDomains] = useState("");
+  const [newMethods, setNewMethods] = useState("GET");
+  const [newPaths, setNewPaths] = useState("");
+  /** The alias being changed; null while a new one is being written. */
+  const [editingRule, setEditingRule] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
   const [newDesc, setNewDesc] = useState("");
   const [newSecretId, setNewSecretId] = useState("");
   const [newFindLoginEnabled, setNewFindLoginEnabled] = useState(false);
@@ -227,30 +213,10 @@ export function useAppController() {
   const [editLoginUsername, setEditLoginUsername] = useState("");
   const [editLoginUris, setEditLoginUris] = useState("");
   const [editLoginFieldPath, setEditLoginFieldPath] = useState("");
-  const [policies, setPolicies] = useState<
-    Array<{
-      alias: string;
-      domains: string;
-      methods: string;
-      injectionType: string;
-      desc: string;
-      connectionId?: string;
-      secretId?: string;
-      connectionRevision?: number;
-      findSelector?: {
-        kind?: string;
-        title: string;
-        username?: string;
-        uris?: string[];
-        fieldId?: string;
-        fieldPath?: string;
-      };
-      /** Owner-set CI release opt-in; kept as is when the form saves the alias again. */
-      release?: Record<string, unknown>;
-      responseFields?: string[] | "status_only" | "full_json";
-      agentRelease?: boolean;
-    }>
-  >([]);
+  const [policies, setPolicies] = useState<Rule[]>([]);
+  const [savedKeys, setSavedKeys] = useState<SavedKey[]>([]);
+  const [savedKeysLoaded, setSavedKeysLoaded] = useState(false);
+  const [ciRules, setCiRules] = useState<CiRule[]>([]);
 
   const [executorApproval, setExecutorApproval] = useState("");
   const [executorFeedback, setExecutorFeedback] = useState<string | null>(null);
@@ -296,7 +262,7 @@ export function useAppController() {
   };
 
   useEffect(() => {
-    if (!user || view !== "dashboard" || activeTab !== "policies") return;
+    if (!user || view !== "dashboard" || activeTab !== "developer") return;
     const controller = new AbortController();
     const load = async () => {
       try {
@@ -318,7 +284,7 @@ export function useAppController() {
     return () => controller.abort();
   }, [activeTab, user, view]);
 
-  // Egress Simulator
+  // Test request
   const [simAlias, setSimAlias] = useState("");
   const [simUrl, setSimUrl] = useState("https://api.github.com/zen");
   const [simMethod, setSimMethod] = useState("GET");
@@ -356,11 +322,11 @@ export function useAppController() {
     ) {
       setView("dashboard");
     }
-    const requestedTab = params.get("tab");
+    const requested = params.get("tab") || "";
     setActiveTab(
-      DASHBOARD_TABS.includes(requestedTab as DashboardTab)
-        ? (requestedTab as DashboardTab)
-        : "overview",
+      DASHBOARD_TABS.includes(requested as DashboardTab)
+        ? (requested as DashboardTab)
+        : (LEGACY_TABS[requested] ?? "keys"),
     );
     checkAuthSession();
   }, []);
@@ -369,7 +335,6 @@ export function useAppController() {
   // first run is skipped so the initial URL is read before it is rewritten.
   const urlSyncReady = useRef(false);
   useEffect(() => {
-    setSidebarOpen(false);
     if (!urlSyncReady.current) {
       urlSyncReady.current = true;
       return;
@@ -439,21 +404,34 @@ export function useAppController() {
     setPolicies(
       data.policies.map((p: any) => ({
         alias: p.alias,
-        domains: p.allowedDomains.join(", "),
-        methods: p.allowedMethods.join(", "),
+        domains: p.allowedDomains ?? [],
+        methods: p.allowedMethods ?? [],
+        paths: p.pathPatterns ?? [],
         injectionType: p.injectionType,
         desc: p.description,
         connectionId: p.connectionId,
         secretId: p.secretId,
         connectionRevision: p.connectionRevision,
         findSelector: p.findSelector,
-        ...(p.release ? { release: p.release } : {}),
-        ...(p.response_fields ? { responseFields: p.response_fields } : {}),
-        ...(p.agentRelease ? { agentRelease: true } : {}),
+        responseFields: p.response_fields,
+        agentRelease: p.agentRelease === true,
+        raw: p,
       })),
     );
     setPoliciesLoaded(true);
   };
+  const refreshKeys = async (signal?: AbortSignal) => {
+    const res = await fetch("/api/user/keys", { signal });
+    if (!res.ok) throw new Error("Unable to load keys");
+    const data = await res.json();
+    if (signal?.aborted) return;
+    setSavedKeys(data.keys ?? []);
+    setCiRules(data.ci ?? []);
+    setSavedKeysLoaded(true);
+  };
+  /** After a write: a stale list is reported, never an error on the write that succeeded. */
+  const reloadKeys = () =>
+    refreshKeys().catch(() => setDashboardNotice("Keys could not be loaded."));
   const refreshVaultConnections = async (signal?: AbortSignal) => {
     const res = await fetch("/api/user/vault-connections", { signal });
     if (!res.ok) throw new Error("Unable to load vault connections");
@@ -486,6 +464,9 @@ export function useAppController() {
     setPoliciesLoaded(false);
     setVaultConnectionsLoaded(false);
     setProviderModes({});
+    setSavedKeys([]);
+    setSavedKeysLoaded(false);
+    setCiRules([]);
     setSaveConnectionId("");
     setSaveTitle("");
     setSaveValue("");
@@ -493,16 +474,18 @@ export function useAppController() {
     setSaveStatus("idle");
     setSavedReference("");
     saveInFlight.current = false;
-    setFindConnectionId("");
-    setFindReference("");
-    setFindStatus("idle");
-    setFindResult(null);
     setSimAlias("");
     setSimResult(null);
     if (user) {
       refreshPolicies(controller.signal).catch(() => {
         if (!controller.signal.aborted)
-          setDashboardNotice("Policies could not be loaded.");
+          setDashboardNotice("Access rules could not be loaded.");
+      });
+      refreshKeys(controller.signal).catch(() => {
+        if (controller.signal.aborted) return;
+        // Show what the rules name rather than waiting for a list that will not come.
+        setSavedKeysLoaded(true);
+        setDashboardNotice("Keys could not be loaded.");
       });
       refreshVaultConnections(controller.signal).catch(() => {
         if (!controller.signal.aborted)
@@ -521,14 +504,14 @@ export function useAppController() {
   }, [policies]);
 
   useEffect(() => {
-    if (user && activeTab === "audit")
+    if (user && activeTab === "activity")
       fetch("/api/user/audit")
         .then(async (res) => {
           if (!res.ok) throw new Error();
           const data = await res.json();
           setAuditLogs(data.logs);
         })
-        .catch(() => setDashboardNotice("Audit records could not be loaded."));
+        .catch(() => setDashboardNotice("Activity could not be loaded."));
   }, [user, activeTab]);
   const handleLogout = async () => {
     try {
@@ -564,13 +547,8 @@ export function useAppController() {
 
   const copyToClipboard = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
-    if (id === "apiKey") {
-      setCopiedKey(true);
-      setTimeout(() => setCopiedKey(false), 2000);
-    } else {
-      setCopiedSnippet(id);
-      setTimeout(() => setCopiedSnippet(null), 2000);
-    }
+    setCopiedSnippet(id);
+    setTimeout(() => setCopiedSnippet(null), 2000);
   };
 
   const handleSaveVault = async (e: React.FormEvent) => {
@@ -706,6 +684,7 @@ export function useAppController() {
         setSaveOperationId("");
         setDeleteConfirmed(false);
         setSaveStatus("saved");
+        await reloadKeys();
         return "saved";
       } else if (
         retryingOperation ||
@@ -891,6 +870,7 @@ export function useAppController() {
               : item,
           ),
         );
+        await reloadKeys();
       } else if (
         data?.error === "save_outcome_unknown" ||
         data?.error === "save_in_progress" ||
@@ -928,161 +908,235 @@ export function useAppController() {
     }
   };
 
-  const handleFindSecret = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const connection = vaultConnections.find(
-      (item) => item.id === findConnectionId,
+  /** Fill the rule form for a new alias on a key, or for an existing alias. */
+  const startRule = ({
+    rule,
+    connectionId,
+    secretId,
+    keyName,
+  }: {
+    rule?: Rule;
+    connectionId?: string;
+    secretId?: string;
+    keyName?: string;
+  }) => {
+    const write = (rule?.raw.secretWrite ?? {}) as Record<string, boolean>;
+    // A key's own name is the natural rule name; a second rule on it gets a suffix.
+    const base = (keyName ?? "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]+/g, "_")
+      .replace(/^[^A-Z]+|_+$/g, "")
+      .slice(0, 60);
+    let suggested = base;
+    for (
+      let n = 2;
+      suggested && policies.some((p) => p.alias === suggested);
+      n++
+    )
+      suggested = `${base}_${n}`;
+    const bound = rule?.connectionId ?? connectionId;
+    setEditingRule(rule?.alias ?? null);
+    setRuleError(null);
+    setNewAlias(rule?.alias ?? suggested);
+    setNewDomains(rule?.domains.join(", ") ?? "");
+    setNewMethods(rule?.methods.join(", ") ?? "GET");
+    setNewPaths(rule?.paths.join("\n") ?? "");
+    setNewDesc(rule?.desc ?? "");
+    // A rule whose vault was disconnected has to be pointed at a key again.
+    const lost = Boolean(
+      rule?.connectionId &&
+      !vaultConnections.some((item) => item.id === rule.connectionId),
     );
-    if (
-      !connection ||
-      !connection.capabilities?.read ||
-      !findReference.trim()
-    ) {
-      setFindStatus("error");
-      setFindResult(null);
-      return;
-    }
-    setFindStatus("searching");
-    setFindResult(null);
-    const requestVersion = ++findRequestVersion.current;
-    const submittedReference = findReference.trim();
-    try {
-      const res = await fetch("/api/user/secrets/find", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          connectionId: connection.id,
-          reference: submittedReference,
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (findRequestVersion.current !== requestVersion) return;
-      if (
-        res.ok &&
-        data?.status === "available" &&
-        typeof data?.provider === "string" &&
-        typeof data?.reference === "string"
-      ) {
-        setFindResult({ provider: data.provider, reference: data.reference });
-        setFindStatus("found");
-      } else {
-        setFindStatus("error");
-      }
-    } catch {
-      if (findRequestVersion.current === requestVersion) setFindStatus("error");
-    }
+    setNewSecretId(lost ? "" : (rule?.secretId ?? secretId ?? ""));
+    setSelectedConnectionId(
+      vaultConnections.some((item) => item.id === bound)
+        ? bound!
+        : vaultConnections[0]?.id || "",
+    );
+    setNewFindLoginEnabled(false);
+    setNewFindLoginTitle("");
+    setNewFindLoginUsername("");
+    setNewFindLoginUris("");
+    setNewFindLoginFieldPath("");
+    setNewSecretWriteCreate(write.create === true);
+    setNewSecretWriteUpdate(write.update === true);
+    setNewSecretWriteDelete(write.delete === true);
   };
 
-  const handleAddPolicy = async (e: React.FormEvent) => {
+  const handleAddPolicy = async (e: React.FormEvent): Promise<boolean> => {
     e.preventDefault();
-    try {
-      let findSelector:
-        | {
-            kind: "login_lookup";
-            title: string;
-            username: string;
-            uris: string[];
-            fieldId: string;
-            fieldPath?: string;
-          }
-        | undefined;
-      if (newFindLoginEnabled) {
-        const connection = vaultConnections.find(
-          (candidate) => candidate.id === selectedConnectionId,
-        );
-        const referenceParts = newSecretId.split("#");
-        let fieldId: string | undefined;
-        try {
-          if (referenceParts.length === 2)
-            fieldId = decodeURIComponent(referenceParts[1]);
-        } catch {
-          fieldId = undefined;
-        }
-        const uris = newFindLoginUris
-          .split(/\r?\n/)
-          .filter((uri) => uri.trim().length > 0);
-        if (
-          connection?.provider !== "onepassword-connect" ||
-          referenceParts.length !== 2 ||
-          !referenceParts[0] ||
-          !fieldId ||
-          !newFindLoginTitle.trim() ||
-          !newFindLoginUsername.trim() ||
-          uris.length === 0 ||
-          uris.length > 16 ||
-          new Set(uris).size !== uris.length ||
-          uris.some((uri) => uri !== uri.trim())
-        )
-          throw new Error("Invalid owner-pinned login locator.");
-        findSelector = {
-          kind: "login_lookup",
-          title: newFindLoginTitle,
-          username: newFindLoginUsername,
-          uris,
-          fieldId,
-          ...(newFindLoginFieldPath.trim().length > 0
-            ? { fieldPath: newFindLoginFieldPath }
-            : {}),
-        };
+    setRuleError(null);
+    const alias = (editingRule ?? newAlias).toUpperCase().trim();
+    const existing = policies.find((policy) => policy.alias === alias);
+    const list = (value: string, separator: RegExp) =>
+      value
+        .split(separator)
+        .map((item) => item.trim())
+        .filter(Boolean);
+    const domains = list(newDomains, /,/);
+    const methods = list(newMethods, /,/).map((item) => item.toUpperCase());
+    const paths = list(newPaths, /\r?\n/);
+    const injectionType = existing?.injectionType ?? "bearer";
+    // Rules of a self-hosted default vault have no connection to pick.
+    const unbound = Boolean(existing && !existing.connectionId);
+    const problem = !/^[A-Z][A-Z0-9_]{0,63}$/.test(alias)
+      ? "Give it a name of capital letters, numbers and _, starting with a letter."
+      : !editingRule && existing
+        ? `A rule named ${alias} already exists. Edit that one or pick another name.`
+        : !unbound && !selectedConnectionId
+          ? "Pick the vault."
+          : !unbound && !newSecretId.trim()
+            ? "Pick the key."
+            : !domains.length
+              ? "Add the website it may call."
+              : !methods.length
+                ? "Pick at least one method."
+                : paths.some((path) => !/^!?\//.test(path))
+                  ? "Start each path with / (or !/ to block it)."
+                  : (methods.some((method) => method !== "GET") ||
+                        injectionType === "body_placeholder") &&
+                      !paths.some((path) => path.startsWith("/"))
+                    ? "Add an allowed path. It is needed for anything besides GET."
+                    : null;
+    if (problem) {
+      setRuleError(problem);
+      return false;
+    }
+    const connection = vaultConnections.find(
+      (candidate) => candidate.id === selectedConnectionId,
+    );
+    const isConnect = connection?.provider === "onepassword-connect";
+    let findSelector: Record<string, unknown> | undefined;
+    if (newFindLoginEnabled && isConnect) {
+      const referenceParts = newSecretId.split("#");
+      let fieldId = "";
+      try {
+        if (referenceParts.length === 2)
+          fieldId = decodeURIComponent(referenceParts[1]);
+      } catch {
+        fieldId = "";
       }
-      const alias = newAlias.toUpperCase().trim();
-      // Saving an existing alias replaces it: carry over its CI release opt-in and agent access,
-      // which this form does not edit, so an edit never silently turns them off.
-      const existing = policies.find((policy) => policy.alias === alias);
-      const existingRelease = existing?.release;
+      const uris = newFindLoginUris
+        .split(/\r?\n/)
+        .filter((uri) => uri.trim().length > 0);
+      if (
+        !referenceParts[0] ||
+        !fieldId ||
+        !newFindLoginTitle.trim() ||
+        !newFindLoginUsername.trim() ||
+        uris.length === 0 ||
+        uris.length > 16 ||
+        new Set(uris).size !== uris.length ||
+        uris.some((uri) => uri !== uri.trim())
+      ) {
+        setRuleError(
+          "Check the login lookup: a field reference, title, username and exact URLs are needed.",
+        );
+        return false;
+      }
+      findSelector = {
+        kind: "login_lookup",
+        title: newFindLoginTitle,
+        username: newFindLoginUsername,
+        uris,
+        fieldId,
+        ...(newFindLoginFieldPath.trim().length > 0
+          ? { fieldPath: newFindLoginFieldPath }
+          : {}),
+      };
+    }
+    // A save replaces the whole policy, so carry over everything this form does not edit: an
+    // edit must never silently turn off an opt-in or drop a limit.
+    const kept: Record<string, unknown> = { ...existing?.raw };
+    delete kept.connectionRevision;
+    delete kept.createdVia;
+    if (
+      existing?.connectionId !== (selectedConnectionId || undefined) ||
+      existing?.secretId !== (newSecretId.trim() || undefined)
+    ) {
+      delete kept.findSelector;
+      delete kept.secretWrite;
+    }
+    if (isConnect) {
+      delete kept.secretWrite;
+      if (newSecretWriteCreate || newSecretWriteUpdate || newSecretWriteDelete)
+        kept.secretWrite = {
+          create: newSecretWriteCreate,
+          update: newSecretWriteUpdate,
+          delete: newSecretWriteDelete,
+        };
+    }
+    delete kept.pathPatterns;
+    try {
       const res = await fetch("/api/user/policies", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          ...kept,
           alias,
-          description: newDesc.trim() || "Custom alias",
-          allowedDomains: newDomains.split(",").map((v) => v.trim()),
-          allowedMethods: newMethods
-            .split(",")
-            .map((v) => v.trim().toUpperCase()),
-          injectionType: newInjectionType,
-          secretId: newSecretId || undefined,
-          connectionId: selectedConnectionId,
+          description: newDesc.trim(),
+          allowedDomains: domains,
+          allowedMethods: methods,
+          ...(paths.length ? { pathPatterns: paths } : {}),
+          injectionType,
+          ...(unbound
+            ? {}
+            : {
+                secretId: newSecretId.trim(),
+                connectionId: selectedConnectionId,
+              }),
           ...(findSelector ? { findSelector } : {}),
-          ...(vaultConnections.some(
-            (connection) =>
-              connection.id === selectedConnectionId &&
-              connection.provider === "onepassword-connect",
-          ) &&
-          (newSecretWriteCreate || newSecretWriteUpdate || newSecretWriteDelete)
-            ? {
-                secretWrite: {
-                  create: newSecretWriteCreate,
-                  update: newSecretWriteUpdate,
-                  delete: newSecretWriteDelete,
-                },
-              }
-            : {}),
-          ...(existingRelease ? { release: existingRelease } : {}),
-          ...(existing?.responseFields
-            ? { response_fields: existing.responseFields }
-            : {}),
-          ...(existing?.agentRelease ? { agentRelease: true } : {}),
         }),
       });
-      if (!res.ok) throw new Error("Policy rejected");
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setRuleError(
+          data?.error === "invalid_policy_domain"
+            ? "That website is not allowed. Enter a public host such as api.example.com."
+            : data?.error === "invalid_path_policy"
+              ? "One of the paths is not valid."
+              : `Not saved (${data?.error ?? res.status}).`,
+        );
+        return false;
+      }
       await refreshPolicies();
       await refreshVaultConnections();
-      setNewAlias("");
-      setNewDesc("");
-      setNewSecretId("");
-      setNewInjectionType("bearer");
-      setNewFindLoginEnabled(false);
-      setNewFindLoginTitle("");
-      setNewFindLoginUsername("");
-      setNewFindLoginUris("");
-      setNewFindLoginFieldPath("");
-      setNewSecretWriteCreate(false);
-      setNewSecretWriteUpdate(false);
-      setNewSecretWriteDelete(false);
+      return true;
+    } catch {
+      setRuleError("Not saved. Check your connection and try again.");
+      return false;
+    }
+  };
+
+  const handleRemoveRule = async (alias: string) => {
+    try {
+      const res = await fetch(
+        `/api/user/policies?alias=${encodeURIComponent(alias)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) throw new Error();
+      await refreshPolicies();
+    } catch {
+      setDashboardNotice(`Access for ${alias} was not removed. Try again.`);
+    }
+  };
+
+  /** Save an unchanged rule again, which binds it to the vault's current credentials. */
+  const handleResumeRule = async (rule: Rule) => {
+    const body = { ...rule.raw };
+    delete body.connectionRevision;
+    delete body.createdVia;
+    try {
+      const res = await fetch("/api/user/policies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error();
+      await refreshPolicies();
     } catch {
       setDashboardNotice(
-        "Policy was not saved. Check your session and policy fields.",
+        `${rule.alias} was not turned back on. Edit it and pick the key again.`,
       );
     }
   };
@@ -1313,8 +1367,6 @@ export function useAppController() {
     policiesLoaded,
     vaultConnectionsLoaded,
     setIsLoadingUser,
-    sidebarOpen,
-    setSidebarOpen,
     handleRevokeAllSessions,
     showAuthModal,
     setShowAuthModal,
@@ -1322,8 +1374,6 @@ export function useAppController() {
     setOnboardingName,
     onboardingStatus,
     setOnboardingStatus,
-    copiedKey,
-    setCopiedKey,
     copiedSnippet,
     setCopiedSnippet,
     vaultProvider,
@@ -1389,15 +1439,6 @@ export function useAppController() {
     setPrivateInputSubmitting,
     privateInputFeedback,
     setPrivateInputFeedback,
-    findConnectionId,
-    setFindConnectionId,
-    findReference,
-    setFindReference,
-    findStatus,
-    setFindStatus,
-    findResult,
-    setFindResult,
-    findRequestVersion,
     handleLoadMorePrivateInputs,
     clearVaultCredentialDraft,
     newAlias,
@@ -1406,8 +1447,6 @@ export function useAppController() {
     setNewDomains,
     newMethods,
     setNewMethods,
-    newInjectionType,
-    setNewInjectionType,
     newDesc,
     setNewDesc,
     newSecretId,
@@ -1491,8 +1530,18 @@ export function useAppController() {
     handleCompareSecret,
     handleEnsureSecret,
     handleFulfillPrivateInput,
-    handleFindSecret,
     handleAddPolicy,
+    startRule,
+    handleRemoveRule,
+    handleResumeRule,
+    newPaths,
+    setNewPaths,
+    editingRule,
+    ruleError,
+    savedKeys,
+    savedKeysLoaded,
+    ciRules,
+    refreshKeys,
     handleAgentAccess,
     handleUpdateLoginLocator,
     handleApproveExecutor,

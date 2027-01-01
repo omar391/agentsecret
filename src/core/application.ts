@@ -2502,6 +2502,16 @@ async function routes(
       return response;
     }
   }
+  if (path === "/api/user/keys" && request.method === "GET")
+    return customerRoute(request, env, async ({ principal }) =>
+      json(
+        await authority<{ keys: unknown[]; ci: unknown[] }>(
+          env,
+          principal.tenant,
+          { op: "saved_keys", principal },
+        ),
+      ),
+    );
   if (path === "/api/user/audit" && request.method === "GET") {
     return customerRoute(request, env, async ({ principal }) =>
       json({

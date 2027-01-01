@@ -1,6 +1,9 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
+/** Open dialogs, so Escape closes only the one on top. */
+const stack: object[] = [];
+
 /** Accessible dialog: labelled, Escape closes it, focus moves inside on open. */
 export function Modal({
   title,
@@ -16,15 +19,24 @@ export function Modal({
   role?: "dialog" | "alertdialog";
 }) {
   const panel = useRef<HTMLDivElement | null>(null);
+  // Callers pass a new function on each render; focus must move in only once.
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
     if (typeof document === "undefined") return;
+    const self = {};
+    stack.push(self);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && stack[stack.length - 1] === self)
+        close.current();
+    };
     document.addEventListener("keydown", onKey);
     panel.current?.focus();
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    return () => {
+      stack.splice(stack.indexOf(self), 1);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, []);
   const titleId = "modal-title-" + title.replace(/\W+/g, "-").toLowerCase();
   return (
     <div

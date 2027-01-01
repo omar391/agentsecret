@@ -5,14 +5,11 @@ import { LandingPage } from "./landing/LandingPage";
 import { Sidebar } from "./dashboard/Sidebar";
 import { TopBar } from "./dashboard/TopBar";
 import { AuthGate } from "./dashboard/AuthGate";
-import { OverviewTab } from "./dashboard/tabs/OverviewTab";
-import { SecretsTab } from "./dashboard/tabs/SecretsTab";
+import { KeysTab } from "./dashboard/tabs/KeysTab";
 import { VaultsTab } from "./dashboard/tabs/VaultsTab";
-import { PoliciesTab } from "./dashboard/tabs/PoliciesTab";
-import { SimulatorTab } from "./dashboard/tabs/SimulatorTab";
-import { CompanionTab } from "./dashboard/tabs/CompanionTab";
+import { ConnectTab } from "./dashboard/tabs/ConnectTab";
 import { AuditTab } from "./dashboard/tabs/AuditTab";
-import { IntegrationsTab } from "./dashboard/tabs/IntegrationsTab";
+import { DeveloperTab } from "./dashboard/tabs/DeveloperTab";
 import { useAppController } from "./app/useAppController";
 
 export default function App() {
@@ -25,8 +22,6 @@ export default function App() {
     showAuthModal,
     dashboardNotice,
     setDashboardNotice,
-    sidebarOpen,
-    setSidebarOpen,
   } = c;
 
   const notice = dashboardNotice && (
@@ -48,15 +43,13 @@ export default function App() {
     <div className="app-root">
       {showAuthModal && <SignInModal c={c} />}
 
-      <p className="status-banner">
-        Strict broker profile: Bitwarden and 1Password service accounts, with
-        owner-approved local companions for password-manager stores. Agent
-        credentials require DPoP. Billing is disabled.
-        {user && <span> Account: {user.id}. </span>}
-      </p>
-
       {view === "landing" && (
         <>
+          <p className="status-banner">
+            Strict broker profile: Bitwarden and 1Password service accounts,
+            with owner-approved local companions for password-manager stores.
+            Agent credentials require DPoP. Billing is disabled.
+          </p>
           {notice && (
             <div className="container" style={{ paddingTop: 16 }}>
               {notice}
@@ -73,14 +66,6 @@ export default function App() {
       {view === "dashboard" && user && (
         <div className="app-shell">
           <Sidebar c={c} />
-          <button
-            type="button"
-            className="sidebar-scrim"
-            data-open={sidebarOpen}
-            aria-label="Close navigation"
-            tabIndex={sidebarOpen ? 0 : -1}
-            onClick={() => setSidebarOpen(false)}
-          />
           <main className="app-main">
             <TopBar c={c} />
             <div className="app-content">
@@ -88,14 +73,11 @@ export default function App() {
               {user.onboarding && !user.onboarding.complete && (
                 <OnboardingForm c={c} />
               )}
-              {activeTab === "overview" && <OverviewTab c={c} />}
-              {activeTab === "secrets" && <SecretsTab c={c} />}
+              {activeTab === "keys" && <KeysTab c={c} />}
               {activeTab === "vaults" && <VaultsTab c={c} />}
-              {activeTab === "policies" && <PoliciesTab c={c} />}
-              {activeTab === "simulator" && <SimulatorTab c={c} />}
-              {activeTab === "oauth" && <CompanionTab c={c} />}
-              {activeTab === "audit" && <AuditTab c={c} />}
-              {activeTab === "integrations" && <IntegrationsTab c={c} />}
+              {activeTab === "connect" && <ConnectTab c={c} />}
+              {activeTab === "activity" && <AuditTab c={c} />}
+              {activeTab === "developer" && <DeveloperTab c={c} />}
             </div>
           </main>
         </div>
