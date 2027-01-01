@@ -1,0 +1,59 @@
+name: Test only (temporary)
+
+# Temporary, never merged to main: runs the suites Linux skips, publishes nothing, uses no secrets.
+on:
+  push:
+    branches: ["claude/project-thread-7vzkk2"]
+
+permissions:
+  contents: read
+
+env:
+  TESTED_COMMIT: 261d0fc29f185495154bb1047e1604c54155e9be
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.15.1" # the version the Mac daemon pins
+          package-manager-cache: false
+      - run: npm ci && npm --prefix web ci
+      - run: npm run build
+      - run: |
+          sw_vers; uname -m; node -v
+          node -p 'Boolean(process.getBuiltinModule("node:ffi"))'
+      - name: Mac daemon suites
+        if: ${{ !cancelled() }}
+        run: npx tsx --test --test-reporter=tap --test-concurrency=1 tests/daemon-{install,lifecycle,setup,service,deploy}.test.ts
+      - name: Mac sandbox suite
+        if: ${{ !cancelled() }}
+        run: node --test --test-reporter=tap tests/macos-runtime.test.mjs
+
+  supervisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - run: npm ci && npm --prefix web ci && npm run build:cli
+      - run: cargo build --locked
+        working-directory: native/agentsecret-supervisor
+      - name: Docker runtime suite with the real supervisor
+        run: npx tsx --test --test-reporter=tap tests/docker-runtime.test.ts
+      - name: Supervisor's own tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked
+        working-directory: native/agentsecret-supervisor
