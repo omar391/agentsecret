@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -128,12 +128,15 @@ fn spawn_gateway(
         .env("AGENTSECRET_GATEWAY_TESTING_ORIGIN", "1")
         .spawn()
         .expect("start gateway supervisor");
-    child
+    let sent = child
         .stdin
         .take()
         .expect("stdin pipe")
-        .write_all(input)
-        .expect("write gateway request");
+        .write_all(input);
+    // A gateway that refuses its arguments may exit before it reads; its output still counts.
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "write gateway request");
+    }
     child.wait_with_output().expect("wait for gateway")
 }
 
