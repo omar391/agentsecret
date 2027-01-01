@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -55,12 +55,15 @@ fn run_with(mut command: Command, input: &str) -> Output {
     if !input.ends_with('\n') {
         input.push('\n');
     }
-    child
+    let sent = child
         .stdin
         .take()
         .expect("open MCP stdin")
-        .write_all(input.as_bytes())
-        .expect("write MCP request");
+        .write_all(input.as_bytes());
+    // A supervisor that refuses its arguments may exit before it reads; its output still counts.
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "write MCP request");
+    }
     child.wait_with_output().expect("wait for MCP supervisor")
 }
 
