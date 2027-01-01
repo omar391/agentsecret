@@ -472,7 +472,7 @@ impl ArgRecorder {
         ));
         let arguments_path = arguments_file.display().to_string();
         let script_contents = format!(
-            "#!/bin/sh\n: > '{arguments_path}'\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\" >> '{arguments_path}'; done\nexit 1\n"
+            "#!/bin/sh\n: > '{arguments_path}'\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\" >> '{arguments_path}'; done\nwhile read -r _; do :; done\nexit 1\n"
         );
         fs::write(&script, script_contents).expect("write recorder script");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))

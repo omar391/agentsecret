@@ -128,11 +128,7 @@ fn spawn_gateway(
         .env("AGENTSECRET_GATEWAY_TESTING_ORIGIN", "1")
         .spawn()
         .expect("start gateway supervisor");
-    let sent = child
-        .stdin
-        .take()
-        .expect("stdin pipe")
-        .write_all(input);
+    let sent = child.stdin.take().expect("stdin pipe").write_all(input);
     // A gateway that refuses its arguments may exit before it reads; its output still counts.
     if let Err(error) = sent {
         assert_eq!(error.kind(), ErrorKind::BrokenPipe, "write gateway request");
